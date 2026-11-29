@@ -1,6 +1,6 @@
 module github.com/joeycumines/grit
 
-go 1.27.1
+go 1.27.4
 
 require (
 	github.com/grailbio/base v0.0.11
