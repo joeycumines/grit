@@ -606,7 +606,7 @@ func TestAllTagsIneligibleIsFixedPoint(t *testing.T) {
 
 	// Tighten the strip rules so that the recorded tag becomes
 	// anchor-ineligible, then synchronize again.
-	out := gritOutput(t, src.gritBin, srcSpec, dstSpec, "strip:^f\\.txt$")
+	out := gritOutput(t, src.gritBin, "-log=debug", srcSpec, dstSpec, "strip:^f\\.txt$")
 	if !strings.Contains(out, "is not applicable") {
 		t.Fatalf("ineligible anchor was not detected and stepped past:\n%s", out)
 	}

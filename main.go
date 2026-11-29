@@ -404,7 +404,7 @@ func main() {
 		// set's length floor deliberately does not apply here.
 		anchorIDs := last[0].OwnLineShipitIDs()
 		if len(anchorIDs) == 0 {
-			log.Printf("anchor %s carries no own-line id; scanning the body", last[0])
+			log.Debug.Printf("anchor %s carries no own-line id; scanning the body", last[0])
 			anchorIDs = last[0].ShipitID()
 		}
 		resolvable := false
@@ -443,18 +443,18 @@ func main() {
 			disjointIDs = append(disjointIDs, id)
 		}
 		if len(anchorIDs) > 0 && !resolvable {
-			log.Printf("commit %s is not applicable to %s: skipping", last[0], dst)
+			log.Debug.Printf("commit %s is not applicable to %s: skipping", last[0], dst)
 			// A mixed anchor logs each category with exactly the ids it
 			// describes.
 			if len(disjointIDs) > 0 {
-				log.Printf("anchor records source id(s) %v not ancestral to source branch %s; ignoring for resume", disjointIDs, srcBranch)
+				log.Debug.Printf("anchor records source id(s) %v not ancestral to source branch %s; ignoring for resume", disjointIDs, srcBranch)
 			}
 			if len(unresolvableIDs) > 0 {
-				log.Printf("anchor records unresolvable source id(s) %v; ignoring for resume", unresolvableIDs)
+				log.Debug.Printf("anchor records unresolvable source id(s) %v; ignoring for resume", unresolvableIDs)
 			}
 			head = last[0].Digest.Hex() + "^"
 			if _, err := dst.RevParse(head); err != nil {
-				log.Printf("anchor walk reached tagged root commit %s with no parent; falling through to initial synchronization", last[0])
+				log.Debug.Printf("anchor walk reached tagged root commit %s with no parent; falling through to initial synchronization", last[0])
 				break
 			}
 			continue
@@ -472,16 +472,16 @@ func main() {
 			// resume revision that differs from the trailing id so the
 			// choice does not look like a mistake.
 			if len(anchorIDs) > 0 && anchorIDs[len(anchorIDs)-1] != ancestralID {
-				log.Printf("resuming from %s, the last id ancestral to %s, instead of trailing id %s", ancestralID, srcBranch, anchorIDs[len(anchorIDs)-1])
+				log.Debug.Printf("resuming from %s, the last id ancestral to %s, instead of trailing id %s", ancestralID, srcBranch, anchorIDs[len(anchorIDs)-1])
 			}
 			resumeID = ancestralID
 			lastCommit = last[0]
 			break
 		}
-		log.Printf("commit %s is not applicable to %s: skipping", last[0], dst)
+		log.Debug.Printf("commit %s is not applicable to %s: skipping", last[0], dst)
 		head = last[0].Digest.Hex() + "^"
 		if _, err := dst.RevParse(head); err != nil {
-			log.Printf("anchor walk reached tagged root commit %s with no parent; falling through to initial synchronization", last[0])
+			log.Debug.Printf("anchor walk reached tagged root commit %s with no parent; falling through to initial synchronization", last[0])
 			break
 		}
 	}

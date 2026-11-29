@@ -621,7 +621,7 @@ func TestGritDisjointResumeAnchorSkipsExclusionFilter(t *testing.T) {
 	src.git("merge", "--no-ff", "-m", "Merge branch 'topic'", "topic")
 	src.git("push", "--force", "origin", "rewritten:"+testBranch)
 
-	out := gritOutput(t, src.gritBin, srcSpec, dstSpec)
+	out := gritOutput(t, src.gritBin, "-log=debug", srcSpec, dstSpec)
 	if !strings.Contains(out, "not ancestral to source branch") {
 		t.Fatalf("disjoint resume anchor was not detected and skipped:\n%s", out)
 	}
@@ -692,7 +692,7 @@ func TestGritTrailingDisjointAnchorIdResumesFromAncestral(t *testing.T) {
 	src.commit("late work")
 	src.git("push", "origin", "rewritten:"+testBranch)
 
-	out := gritOutput(t, src.gritBin, srcSpec, dstSpec)
+	out := gritOutput(t, src.gritBin, "-log=debug", srcSpec, dstSpec)
 	if !strings.Contains(out, "instead of trailing id") {
 		t.Fatalf("resume did not prefer the ancestral id over the trailing disjoint id:\n%s", out)
 	}
@@ -754,7 +754,7 @@ func TestGritMixedAnchorLogsEachIDCategory(t *testing.T) {
 	dst.git("commit", "--amend", "-m", msg)
 	dst.git("push", "--force", "origin", "HEAD")
 
-	out := gritOutput(t, src.gritBin, srcSpec, dstSpec)
+	out := gritOutput(t, src.gritBin, "-log=debug", srcSpec, dstSpec)
 	if !strings.Contains(out, "unresolvable source id(s) ["+garbageID+"]") {
 		t.Fatalf("mixed anchor did not log the unresolvable id in its own message:\n%s", out)
 	}
