@@ -172,7 +172,7 @@ func TestLinearizeKeepsFirstParentOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rev-list parents: %v\n%s", err, out)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		if fields := strings.Fields(line); len(fields) > 2 {
 			t.Fatalf("commit %s has %d parents after Linearize, want at most one", fields[0][:7], len(fields)-1)
 		}
@@ -225,4 +225,148 @@ func TestLinearizeHelpDocumentsCacheScopedRewrite(t *testing.T) {
 		!strings.Contains(help, "left untouched") {
 		t.Fatalf("-linearize help does not document the cache-scoped rewrite:\n%s", help)
 	}
+}
+
+// pauseLinearized pauses a -linearize run on a genuine conflict in f.txt that
+// sits behind a merge, so that linearization changes its digest, and returns
+// the paused clone.
+func pauseLinearized(t *testing.T, src, dst *gritRepo, srcSpec, dstSpec string) string {
+	t.Helper()
+	src.write("proj/f.txt", "base\n")
+	src.commit("base")
+	src.push()
+	gritLinearize(t, src.gritBin, srcSpec, dstSpec)
+	dst.pull()
+	dst.write("f.txt", "destination\n")
+	dst.commit("destination edit")
+	dst.push()
+	src.git("checkout", "-q", "-b", "side")
+	src.write("proj/s.txt", "s\n")
+	src.commit("side work")
+	src.git("checkout", "-q", testBranch)
+	src.write("proj/m.txt", "m\n")
+	src.commit("mainline work")
+	src.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+	src.write("proj/f.txt", "source\n")
+	src.commit("conflicting work")
+	src.write("proj/later.txt", "later\n")
+	src.commit("later work")
+	src.push()
+	out, err := runGrit(src.gritBin, linearizeArgs(srcSpec, dstSpec))
+	if err == nil || !strings.Contains(out, "conflict") {
+		t.Fatalf("expected a paused conflict (err=%v):\n%s", err, out)
+	}
+	return gritCloneDir(t, dst.bare, "", testBranch)
+}
+
+func linearizeArgs(srcSpec, dstSpec string, extra ...string) []string {
+	args := append([]string{"-config=user.name=test,user.email=" + testAuthorEnv, "-linearize", "-push"}, extra...)
+	return append(args, srcSpec, dstSpec)
+}
+
+func requireLinearizedFixedPoint(t *testing.T, src, dst *gritRepo, srcSpec, dstSpec string) {
+	t.Helper()
+	before := dst.head()
+	out := gritLinearize(t, src.gritBin, srcSpec, dstSpec)
+	if !strings.Contains(out, "nothing to do") || dst.head() != before {
+		t.Fatalf("linearized rerun is not a fixed point:\n%s", out)
+	}
+}
+
+// TestLinearizeSkippedWhilePaused pins that a paused session short-circuits
+// before the source clone is rewritten.
+func TestLinearizeSkippedWhilePaused(t *testing.T) {
+	src, dst := setupGritRepos(t)
+	srcSpec, dstSpec := linearizeSpecs(src, dst)
+	pauseLinearized(t, src, dst, srcSpec, dstSpec)
+
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "cut"), []byte("#!/bin/sh\nexit 42\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := runGrit(src.gritBin, linearizeArgs(srcSpec, dstSpec))
+	if err == nil || !strings.Contains(out, "resolution is still pending") {
+		t.Fatalf("paused session did not short-circuit linearization (err=%v):\n%s", err, out)
+	}
+}
+
+// TestLinearizeManualResolutionIsFinal pins that a resolution preserved
+// locally is recognized by the next -linearize run without being pushed
+// first, and that a push-less run never publishes it.
+func TestLinearizeManualResolutionIsFinal(t *testing.T) {
+	src, dst := setupGritRepos(t)
+	srcSpec, dstSpec := linearizeSpecs(src, dst)
+	clone := pauseLinearized(t, src, dst, srcSpec, dstSpec)
+	writeFile(t, filepath.Join(clone, "f.txt"), "resolved\n")
+	runGit(t, clone, "add", "f.txt")
+	runGitConfigured(t, clone, "-c", "core.editor=true", "am", "--continue")
+
+	before := dst.head()
+	out, err := runGrit(src.gritBin, []string{
+		"-config=user.name=test,user.email=" + testAuthorEnv, "-linearize", srcSpec, dstSpec,
+	})
+	if err != nil {
+		t.Fatalf("push-less resume failed: %v\n%s", err, out)
+	}
+	if got := dst.head(); got != before {
+		t.Fatalf("run without -push published %s", got)
+	}
+	if out := gritLinearize(t, src.gritBin, srcSpec, dstSpec); strings.Contains(out, "applying ") {
+		t.Fatalf("preserved commits were applied again:\n%s", out)
+	}
+	dst.pull()
+	if got := dstRead(t, dst.dir, "f.txt"); got != "resolved\n" {
+		t.Fatalf("resolution was lost: %q", got)
+	}
+	if got := dstRead(t, dst.dir, "later.txt"); got != "later\n" {
+		t.Fatalf("later work did not land: %q", got)
+	}
+	requireLinearizedFixedPoint(t, src, dst, srcSpec, dstSpec)
+}
+
+// TestLinearizeResolveEmptyIsFinal pins -resolve-empty against a linearized
+// source, and that a mismatched linearization setting is refused.
+func TestLinearizeResolveEmptyIsFinal(t *testing.T) {
+	src, dst := setupGritRepos(t)
+	srcSpec, dstSpec := linearizeSpecs(src, dst)
+	clone := pauseLinearized(t, src, dst, srcSpec, dstSpec)
+	runGit(t, clone, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".")
+	out, err := runGrit(src.gritBin, []string{
+		"-config=user.name=test,user.email=" + testAuthorEnv, "-push", "-resolve-empty", srcSpec, dstSpec,
+	})
+	if err == nil || !strings.Contains(out, "different source, destination, or sync configuration") {
+		t.Fatalf("mismatched linearization was accepted (err=%v):\n%s", err, out)
+	}
+	if out, err := runGrit(src.gritBin, linearizeArgs(srcSpec, dstSpec, "-resolve-empty")); err != nil {
+		t.Fatalf("resolve-empty with -linearize: %v\n%s", err, out)
+	}
+	dst.pull()
+	if got := dstRead(t, dst.dir, "f.txt"); got != "destination\n" {
+		t.Fatalf("no-op resolution changed content: %q", got)
+	}
+	if got := dstRead(t, dst.dir, "later.txt"); got != "later\n" {
+		t.Fatalf("later work did not land: %q", got)
+	}
+	requireLinearizedFixedPoint(t, src, dst, srcSpec, dstSpec)
+}
+
+// TestLinearizeSwitchReachesFixedPoint pins that dropping -linearize, which
+// changes every source id behind the first merge, settles: already mirrored
+// content converges instead of being applied twice.
+func TestLinearizeSwitchReachesFixedPoint(t *testing.T) {
+	src, dst := setupGritRepos(t)
+	buildTangledHistory(t, src)
+	srcSpec, dstSpec := linearizeSpecs(src, dst)
+	gritLinearize(t, src.gritBin, srcSpec, dstSpec)
+	dst.pull()
+	before := dstCommitCount(t, dst)
+	gritOutputStrict(t, src.gritBin, srcSpec, dstSpec)
+	dst.pull()
+	if got := dstCommitCount(t, dst); got > before+1 {
+		t.Fatalf("switching modes added %d commits, want at most one anchor", got-before)
+	}
+	compareDirs(t, filepath.Join(src.dir, "proj"), dst.dir)
+	requireFixedPoint(t, src, dst, srcSpec, dstSpec)
+	requireLinearizedFixedPoint(t, src, dst, srcSpec, dstSpec)
 }

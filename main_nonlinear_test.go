@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -170,12 +171,37 @@ func (r *gritRepo) shipitCount() int {
 	r.t.Helper()
 	out := r.gitOut("log", "--format=%H", "--grep=^\\s*\\(fb\\)\\?shipit-source-id: [a-z0-9]\\+$")
 	n := 0
-	for _, line := range bytes.Split([]byte(out), []byte("\n")) {
+	for line := range bytes.SplitSeq([]byte(out), []byte("\n")) {
 		if len(bytes.TrimSpace(line)) > 0 {
 			n++
 		}
 	}
 	return n
+}
+
+// gritBinary builds the grit binary once per test process: rebuilding it for
+// every test would dominate the suite's run time.
+var gritBinary = sync.OnceValues(func() (string, error) {
+	dir, err := os.MkdirTemp("", "grit-bin")
+	if err != nil {
+		return "", err
+	}
+	gritBinaryDir = dir
+	bin := filepath.Join(dir, "grit")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("go build: %v\n%s", err, out)
+	}
+	return bin, nil
+})
+
+var gritBinaryDir string
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if gritBinaryDir != "" {
+		os.RemoveAll(gritBinaryDir)
+	}
+	os.Exit(code)
 }
 
 // setupGritRepos builds the grit binary and creates a bare source
@@ -186,10 +212,9 @@ func setupGritRepos(t *testing.T) (src, dst *gritRepo) {
 	t.Helper()
 	t.Setenv("TEST_TMPDIR", t.TempDir())
 
-	bin := filepath.Join(t.TempDir(), "grit")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
+	bin, err := gritBinary()
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	base := t.TempDir()

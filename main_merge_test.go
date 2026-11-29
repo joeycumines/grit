@@ -119,7 +119,7 @@ func TestGritOursDiscardReplicatesAndStaysDiscarded(t *testing.T) {
 }
 
 // TestGritTrivialMergeFree proves a merge matching its ancestors' state adds
-// zero destination commits and takes no tag.
+// zero destination commits; its record rides on the last change landed.
 func TestGritTrivialMergeFree(t *testing.T) {
 	src, dst := setupGritRepos(t)
 	srcSpec := src.bare + ",proj/," + testBranch
@@ -334,7 +334,7 @@ func TestGritBidirectionalMergeStability(t *testing.T) {
 }
 
 // TestGritMergeRespectsStripRules proves strip rules gate merge content like
-// regular commits: no smuggling, survivors replicate, corrective untagged.
+// regular commits: no smuggling, survivors replicate, corrective tagged.
 func TestGritMergeRespectsStripRules(t *testing.T) {
 	src, dst := setupGritRepos(t)
 	srcSpec := src.bare + ",proj/," + testBranch
@@ -367,12 +367,8 @@ func TestGritMergeRespectsStripRules(t *testing.T) {
 	if got := dstRead(t, dst.dir, "f.txt"); got != "holy" {
 		t.Fatalf("evil resolution did not replicate alongside the strip: f.txt = %q", got)
 	}
-	msg := dst.gitOut("log", "-n", "1", "--format=%B")
-	if strings.Contains(msg, "fbshipit-source-id:") {
-		t.Fatalf("partially stripped merge was permanently tagged:\n%s", msg)
-	}
-	if !strings.Contains(msg, "grit-convergence-pruned:") {
-		t.Fatalf("partially stripped merge lacks the re-examinability marker:\n%s", msg)
+	if msg := requireTag(t, dst, srcHead(src)); strings.Contains(msg, "grit-convergence-pruned:") {
+		t.Fatalf("stripped paths were counted as converged:\n%s", msg)
 	}
 
 	out := gritOutput(t, src.gritBin, srcSpec, dstSpec, "strip:^secret.txt$")

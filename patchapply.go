@@ -32,21 +32,21 @@ func pausedAMContextID(srcURL, srcPrefix, srcBranch, dstURL, dstPrefix, dstBranc
 // reconcilePatch derives the corrective patch replicating merge m's net
 // effect at its topological position, where every ancestor change has
 // already been applied to the destination. The desired state is the
-// merge's own tree restricted to the paths the merge touched within the
-// source prefix, relocated under the destination prefix. The difference
-// is taken against the destination's current tree, so the corrective
-// patch converges those paths to the merged state by construction and,
-// before rewrite rules transform it, cannot itself conflict: a
-// destination-side edit on a path the merge resolves is superseded
-// rather than paused. Conflicts on paths the merge's ancestor commits
-// touch still pause loudly through their own three-way application.
-// Hand-resolved ("evil") content and "-s ours" discards are both
+// merge's own tree restricted to the (unstripped) paths the merge settles
+// itself, relocated under the destination prefix, with rewrite rules applied
+// to its content. The difference is taken against the destination's current tree, so the
+// corrective patch converges those paths to the merged state by construction
+// and cannot itself conflict: a destination-side edit on a path the merge
+// resolves is superseded rather than paused. Conflicts on paths the merge's
+// ancestor commits touch still pause loudly through their own three-way
+// application. Hand-resolved ("evil") content and "-s ours" discards are both
 // expressed this way, byte-exactly.
-// The returned patch is untagged: the caller decides between the merge's
-// shipit tag and a re-examinability marker after applying path rules.
-// An empty result reports a converged state: trivial merges replicate
-// nothing and take no tag.
-func reconcilePatch(src, dst *git.Repo, m *git.Commit) (git.Patch, bool, error) {
+//
+// Rules are applied to the desired state rather than to the resulting diff:
+// the destination holds rewritten content, which a diff against raw content
+// would misread as divergence. The returned patch is untagged; an empty
+// result reports a converged state.
+func reconcilePatch(src, dst *git.Repo, rules rules, m *git.Commit, settled map[string]bool) (git.Patch, bool, error) {
 	commits, err := src.LogIgnoringPrefix("-1", "--date=rfc2822", m.Digest.Hex())
 	if err != nil {
 		return git.Patch{}, false, err
@@ -59,12 +59,31 @@ func reconcilePatch(src, dst *git.Repo, m *git.Commit) (git.Patch, bool, error) 
 	if err != nil {
 		return git.Patch{}, false, err
 	}
-	entries, removals, err := src.MergeChangeset(m.Digest.Hex(), parents, dst.Prefix())
+	allEntries, allRemovals, err := src.MergeChangeset(m.Digest.Hex(), parents, dst.Prefix())
 	if err != nil {
 		return git.Patch{}, false, err
 	}
-	if len(entries) == 0 && len(removals) == 0 {
-		return git.Patch{}, true, nil
+	var entries []git.TreeEntry
+	for _, e := range allEntries {
+		if !settled[e.Path] {
+			continue
+		}
+		if rules.mayRewrite(e.Path) && e.Mode != gitlinkMode {
+			content, err := src.ReadBlob(e.Blob)
+			if err != nil {
+				return git.Patch{}, false, err
+			}
+			if e.Blob, err = dst.WriteBlob(rules.rewriteContent(e.Path, content)); err != nil {
+				return git.Patch{}, false, err
+			}
+		}
+		entries = append(entries, e)
+	}
+	var removals []string
+	for _, path := range allRemovals {
+		if settled[path] {
+			removals = append(removals, path)
+		}
 	}
 	desired, err := dst.DesiredTree(entries, removals)
 	if err != nil {
@@ -93,16 +112,42 @@ func reconcilePatch(src, dst *git.Repo, m *git.Commit) (git.Patch, bool, error) 
 	return patch, false, nil
 }
 
+// tagPatch attaches the trailers that account for the patch's source commit,
+// replacing the message with a placeholder when rules strip it. Every patch
+// grit applies is tagged: an untagged one could be neither recognized nor
+// recorded once landed, however it was resolved.
+func tagPatch(patch *git.Patch, stripMessage bool, trailers ...string) {
+	if stripMessage {
+		patch.Subject = "Stripped commit"
+		patch.Body = "Commit message stripped."
+	}
+	patch.Body = git.AppendTrailers(patch.Body, trailers...)
+}
+
+// logPauseGuidance explains how to conclude a paused session.
+func logPauseGuidance(root string) {
+	log.Printf("  inspect:   git -C %s status", root)
+	log.Printf("             git -C %s am --show-current-patch=diff", root)
+	log.Printf("  resolve:   edit the conflicted files, then git -C %s add <files>", root)
+	log.Printf("             git -C %s am --continue, then re-run this grit command", root)
+	log.Printf("  no-op:     to record the patch without changing the destination, discard the attempt with")
+	log.Printf("             git -C %s restore --source=HEAD --staged --worktree -- .", root)
+	log.Printf("             then re-run this grit command with -resolve-empty added; it refuses tracked changes")
+	log.Printf("             use the same source, destination, config, rules, and linearize setting")
+	log.Printf("             that invocation resumes processing; -push pushes on success")
+	log.Printf("  abandon:   git -C %s am --abort (or --skip) records nothing: the next run applies the patch again", root)
+}
+
 // applyPatch applies patch to the destination repository with loud
-// pausing on genuine conflicts, counts commits that actually moved the
-// destination HEAD into *ncommit, and copies any LFS objects the patch
-// touches from the source repository.
-func applyPatch(dst, src *git.Repo, patch git.Patch, c *git.Commit, ncommit *int, contextID string) {
+// pausing on genuine conflicts, and copies any LFS objects the patch
+// touches from the source repository. It reports whether the destination
+// HEAD actually moved: am --3way may legitimately conclude "No changes --
+// Patch already applied", creating no commit.
+func applyPatch(dst, src *git.Repo, patch git.Patch, c *git.Commit, contextID string) (landed bool) {
 	headBeforeApply, err := dst.Head()
 	if err != nil {
 		log.Fatal(err)
 	}
-	*ncommit++
 	log.Printf("applying %s", c)
 	if err := dst.Apply(patch); err != nil {
 		if inProgress, _ := dst.InProgressAM(); inProgress {
@@ -111,27 +156,23 @@ func applyPatch(dst, src *git.Repo, patch git.Patch, c *git.Commit, ncommit *int
 			}
 			log.Printf("conflict: %s did not apply cleanly", patch)
 			log.Printf("the session is paused for manual resolution in %s", dst.RepoRoot())
-			log.Printf("  inspect:   git -C %s status", dst.RepoRoot())
-			log.Printf("             git -C %s am --show-current-patch=diff", dst.RepoRoot())
-			log.Printf("  resolve:   edit the conflicted files, then git -C %s add <files>", dst.RepoRoot())
-			log.Printf("             git -C %s am --continue   (or --abort to abandon the session)", dst.RepoRoot())
-			log.Printf("  no-op:     for a tagged patch, restore all tracked changes to HEAD, then re-run with -resolve-empty")
-			log.Printf("             use the same source, destination, config, rules, and linearize setting")
-			log.Printf("             untagged patches cannot use this option; it refuses tracked changes")
-			log.Printf("             that invocation resumes processing; -push pushes on success")
-			log.Printf("  regular:   after resolving with git am --continue, re-run this grit command")
+			logPauseGuidance(dst.RepoRoot())
 		}
 		log.Fatalf("%s: apply %s: %s", dst, patch, err)
 	}
-	if headAfterApply, herr := dst.Head(); herr == nil && headAfterApply == headBeforeApply {
+	headAfterApply, err := dst.Head()
+	if err != nil {
+		log.Fatal(err)
+	}
+	landed = headAfterApply != headBeforeApply
+	if !landed {
 		// Three-way application concluded that the destination already
 		// contained this change: nothing was committed.
-		*ncommit--
 		log.Printf("no changes for %s; treated as converged", c)
 	}
 	if !patch.MaybeContainsLFSPointer() {
 		log.Debug.Printf("%s: patch contains no LFS pointers", patch)
-		return
+		return landed
 	}
 	// Copy any LFS objects that were touched by this change.
 	// Doing it this way allows us to download only LFS objects
@@ -144,7 +185,7 @@ func applyPatch(dst, src *git.Repo, patch git.Patch, c *git.Commit, ncommit *int
 	srcRelative := srcRelativeDiffPaths(patch.Diffs, dst.Prefix())
 	ptrs, err := dst.ListLFSPointers()
 	if err != nil {
-		rollbackApply(dst, headBeforeApply, ncommit)
+		rollbackApply(dst, headBeforeApply)
 		log.Fatalf("listing LFS pointers: %v", err)
 	}
 	for _, ptr := range ptrs {
@@ -152,10 +193,11 @@ func applyPatch(dst, src *git.Repo, patch git.Patch, c *git.Commit, ncommit *int
 			continue
 		}
 		if err := dst.CopyLFSObject(src, ptr); err != nil {
-			rollbackApply(dst, headBeforeApply, ncommit)
+			rollbackApply(dst, headBeforeApply)
 			log.Fatalf("copying LFS object %s: %v", ptr, err)
 		}
 	}
+	return landed
 }
 
 // invertDst maps a destination path back to its source-relative form: the
@@ -181,15 +223,13 @@ func invertDst(path, dstPrefix string) string {
 
 // rollbackApply undoes a just-committed patch application after a
 // post-commit step failed, so the source commit stays unprocessed and the
-// next run retries the whole unit. The commit count is restored alongside
-// HEAD; rollback itself is best-effort and loud on failure.
-func rollbackApply(dst *git.Repo, headBeforeApply string, ncommit *int) {
+// next run retries the whole unit. Rollback itself is best-effort and loud
+// on failure.
+func rollbackApply(dst *git.Repo, headBeforeApply string) {
 	if headAfter, herr := dst.Head(); herr == nil && headAfter != headBeforeApply {
 		if rerr := dst.ResetToCommit(headBeforeApply); rerr != nil {
 			log.Printf("rolling back failed LFS step also failed: %v", rerr)
-			return
 		}
-		*ncommit--
 	}
 }
 

@@ -419,3 +419,67 @@ func TestIsZeroBlob(t *testing.T) {
 		}
 	}
 }
+
+func TestRewriteContent(t *testing.T) {
+	rule := func(path, old, new string) rewriteRule {
+		return rewriteRule{regexp.MustCompile(path), regexp.MustCompile(old), []byte(new)}
+	}
+	for _, tc := range []struct {
+		name      string
+		rules     []rewriteRule
+		in, wants string
+	}{
+		{"terminated", []rewriteRule{rule("f", "RAW", "DONE")}, "RAW\nkeep\n", "DONE\nkeep\n"},
+		{"unterminated", []rewriteRule{rule("f", "RAW", "DONE")}, "keep\nRAW", "keep\nDONE"},
+		{"empty", []rewriteRule{rule("f", "^.*$", "x")}, "", ""},
+		{"blank lines survive", []rewriteRule{rule("f", "a", "b")}, "\na\n\n", "\nb\n\n"},
+		{"path mismatch", []rewriteRule{rule("other", "RAW", "DONE")}, "RAW\n", "RAW\n"},
+		{"rules chain", []rewriteRule{rule("f", "a", "b"), rule("f", "b", "c")}, "a\n", "c\n"},
+		// Rules see added lines behind their marker, as in a diff.
+		{"marker anchored", []rewriteRule{rule("f", `^\+RAW`, "+DONE")}, "RAW\nxRAW\n", "DONE\nxRAW\n"},
+		{"binary", []rewriteRule{rule("f", "RAW", "DONE")}, "RAW\x00", "RAW\x00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := []byte(tc.in)
+			if got := string(rules{rewrite: tc.rules}.rewriteContent("f", in)); got != tc.wants {
+				t.Errorf("rewriteContent(%q) = %q, want %q", tc.in, got, tc.wants)
+			}
+			if string(in) != tc.in {
+				t.Errorf("input was modified: %q", in)
+			}
+		})
+	}
+}
+
+func TestViewScope(t *testing.T) {
+	base := viewScope("proj/", "dst/")
+	if viewScope("proj", "dst") != base {
+		t.Error("prefix spelling changed the scope")
+	}
+	for _, other := range [][2]string{{"", ""}, {"proj", ""}, {"", "dst"}, {"projd", "st"}, {"dst", "proj"}} {
+		if viewScope(other[0], other[1]) == base {
+			t.Errorf("view %q collides", other)
+		}
+	}
+}
+
+func TestLineScope(t *testing.T) {
+	base := lineScope("view", "main", "main")
+	for _, other := range [][3]string{{"view", "release", "main"}, {"view", "main", "release"}, {"other", "main", "main"}, {"view", "mainm", "ain"}} {
+		if lineScope(other[0], other[1], other[2]) == base {
+			t.Errorf("line %q collides", other)
+		}
+	}
+}
+
+func TestTagPatch(t *testing.T) {
+	p := git.Patch{Subject: "internal", Body: "secret\n\n"}
+	tagPatch(&p, false, "a: 1", "b: 2")
+	if p.Subject != "internal" || p.Body != "secret\n\na: 1\nb: 2" {
+		t.Fatalf("patch = %q %q", p.Subject, p.Body)
+	}
+	tagPatch(&p, true, "c: 3")
+	if p.Subject != "Stripped commit" || p.Body != "Commit message stripped.\n\nc: 3" {
+		t.Fatalf("stripped patch = %q %q", p.Subject, p.Body)
+	}
+}

@@ -44,11 +44,12 @@ func TestDuplicateAddConvergence(t *testing.T) {
 	dst.pull()
 	compareDirs(t, filepath.Join(src.dir, "proj"), dst.dir)
 
-	// The applied commit carries the real change but, being partially
-	// pruned, deliberately no shipit tag, so it stays re-examinable.
+	// The applied commit carries the real change; its tag accounts for the
+	// source commit, and the marker documents what it lacks.
 	tip := strings.TrimSpace(dst.gitOut("log", "-1", "--format=%B"))
-	if strings.Contains(tip, "fbshipit-source-id: ") {
-		t.Fatalf("partially-pruned commit was tagged: %q", tip)
+	if !strings.Contains(tip, "fbshipit-source-id: "+srcHead(src)) ||
+		!strings.Contains(tip, "grit-convergence-pruned: 1/2") {
+		t.Fatalf("partially-pruned commit is not tagged and documented: %q", tip)
 	}
 	if !strings.Contains(tip, "side work with duplicate add") {
 		t.Fatalf("destination tip is not the mirrored commit: %q", tip)
@@ -209,7 +210,8 @@ func TestLegacyAbbreviatedAnchorSuppressesReplay(t *testing.T) {
 }
 
 // TestFullyConvergedCommitSkipped verifies the whole-commit skip path: a source
-// commit already matching the destination creates nothing and stays accounted.
+// commit already matching the destination is not copied but recorded by one
+// empty anchor, and a later destination divergence does not reopen it.
 func TestFullyConvergedCommitSkipped(t *testing.T) {
 	src, dst := setupGritRepos(t)
 
@@ -240,17 +242,36 @@ func TestFullyConvergedCommitSkipped(t *testing.T) {
 	if !strings.Contains(out, "1 commits skipped as already converged") {
 		t.Fatalf("skip accounting missing:\n%s", out)
 	}
-	if !strings.Contains(out, "nothing to do") {
-		t.Fatalf("fully converged commit should leave nothing to push:\n%s", out)
-	}
-	// No destination commit may exist for the skipped source commit.
+	dst.pull()
+	// No destination commit may exist for the skipped source commit itself:
+	// the anchor neither changes files nor repeats the source message.
 	tip := strings.TrimSpace(dst.gitOut("log", "-1", "--format=%B"))
 	if strings.Contains(tip, "fully converged source commit") {
-		t.Fatalf("empty destination commit was created for a converged source commit: %q", tip)
+		t.Fatalf("a destination commit was created for a converged source commit: %q", tip)
 	}
+	if !strings.Contains(tip, "fbshipit-source-id: "+srcHead(src)) {
+		t.Fatalf("converged source commit is not recorded: %q", tip)
+	}
+	if got := strings.TrimSpace(dst.gitOut("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")); got != "" {
+		t.Fatalf("anchor changes files: %s", got)
+	}
+	requireFixedPoint(t, src, dst, srcSpec, dstSpec)
+	requireEditSurvives(t, src, dst, srcSpec, dstSpec, "only.txt", "diverged\n")
+}
 
-	// Dump mode previews the unpruned candidate set from the source side
-	// only: pruning is state-dependent and therefore deliberately absent.
+// TestDumpPreviewsUnprunedCandidates verifies that dump mode previews the
+// candidate set from the source side only: pruning is state-dependent and
+// therefore deliberately absent, and nothing is recorded.
+func TestDumpPreviewsUnprunedCandidates(t *testing.T) {
+	src, dst, srcSpec, dstSpec := syncedPair(t, map[string]string{"base.txt": "v1"})
+	dst.write("only.txt", "already here\n")
+	dst.commit("direct destination commit")
+	dst.push()
+	src.write("proj/only.txt", "already here\n")
+	src.commit("fully converged source commit")
+	src.push()
+
+	before := dst.head()
 	dump := gritDumpOutput(t, src.gritBin, srcSpec, dstSpec)
 	if !strings.Contains(dump, "b/only.txt") {
 		t.Fatalf("dump mode did not include the converged commit's diff:\n%s", dump)
@@ -258,18 +279,9 @@ func TestFullyConvergedCommitSkipped(t *testing.T) {
 	if strings.Contains(dump, "skipping converged") {
 		t.Fatalf("dump mode should not apply destination-state-dependent pruning:\n%s", dump)
 	}
-
-	// Converged commits are re-examined on every run rather than
-	// permanently skipped: once the destination diverges from the source
-	// commit's post-image, the diff stops being prunable and the commit
-	// is genuinely reconsidered. For an identical-path content conflict
-	// that reconsideration surfaces loudly.
-	dst.write("only.txt", "diverged\n")
-	dst.commit("destination diverges")
-	dst.push()
-	out = gritOutput(t, src.gritBin, srcSpec, dstSpec)
-	if !strings.Contains(out, "conflict") {
-		t.Fatalf("re-examined converged commit after divergence should surface loudly:\n%s", out)
+	clone := gritCloneDir(t, dst.bare, "", testBranch)
+	if got := strings.TrimSpace(runGitOut(t, clone, "rev-parse", "HEAD")); got != before {
+		t.Fatalf("dump mode recorded an anchor: HEAD %s, want %s", got, before)
 	}
 }
 
@@ -458,8 +470,9 @@ func TestModeFlipIsNotConverged(t *testing.T) {
 	}
 }
 
-// TestRewrittenPathNeverPruned pins that rewrite-rule paths never converge-prune:
-// the recorded post-image is pre-rewrite, so equality would freeze raw content.
+// TestRewrittenPathNeverPruned pins that rewrite-rule paths never converge
+// against their raw form: the recorded post-image is pre-rewrite, so equality
+// with it would freeze raw content. See TestRewrittenPathConverges.
 func TestRewrittenPathNeverPruned(t *testing.T) {
 	src, dst := setupGritRepos(t)
 
@@ -605,9 +618,10 @@ func TestAllTagsIneligibleIsFixedPoint(t *testing.T) {
 	}
 }
 
-// TestPartiallyPrunedCommitReexamined pins that a partially converged commit
-// lands untagged and is restored by re-examination if the destination loses it.
-func TestPartiallyPrunedCommitReexamined(t *testing.T) {
+// TestPartiallyPrunedCommitIsFinal pins that a partially converged commit is
+// accounted for like any other: the destination may later revert either half
+// without a run reverting the revert.
+func TestPartiallyPrunedCommitIsFinal(t *testing.T) {
 	src, dst := setupGritRepos(t)
 
 	srcSpec := src.bare + ",proj/," + testBranch
@@ -633,51 +647,23 @@ func TestPartiallyPrunedCommitReexamined(t *testing.T) {
 	if !strings.Contains(out, "1 of 2 diffs already converged") {
 		t.Fatalf("partial convergence was not detected:\n%s", out)
 	}
-	if strings.Contains(strings.TrimSpace(dst.gitOut("log", "-1", "--format=%B")), "fbshipit-source-id:") {
-		t.Fatalf("partially-pruned commit was tagged, freezing it against re-examination")
-	}
 	dst.pull()
+	requireTag(t, dst, srcHead(src))
+	requireFixedPoint(t, src, dst, srcSpec, dstSpec)
 
-	// Quiet fixed point while nothing diverges.
-	out = gritOutput(t, src.gritBin, srcSpec, dstSpec)
-	if !strings.Contains(out, "nothing to do") {
-		t.Fatalf("partial commit did not reach a fixed point:\n%s", out)
-	}
-
-	// The destination loses the applied half via a pure revert;
-	// re-examination must then restore it without noise. (A divergent
-	// rewrite would surface as a resolvable conflict instead, the same
-	// lifecycle as TestSessionPauseResume.)
-	dst.write("a.txt", "A1\n")
-	dst.commit("destination reverts the applied half")
-	dst.push()
-	out = gritOutput(t, src.gritBin, srcSpec, dstSpec)
-	if strings.Contains(out, "nothing to do") {
-		t.Fatalf("reverted half was not re-examined:\n%s", out)
-	}
-	dst.pull()
-	if got := dstRead(t, dst.dir, "a.txt"); got != "A2\n" {
-		t.Fatalf("applied half was not restored: %q", got)
-	}
+	requireEditSurvives(t, src, dst, srcSpec, dstSpec, "a.txt", "A1\n")
+	requireEditSurvives(t, src, dst, srcSpec, dstSpec, "c.txt", "C2\n")
 }
 
-// TestStripMessagePartialStaysUntagged pins that strip-message rules cannot
-// re-tag a partially-pruned commit: it lands untagged and stays re-examinable.
-func TestStripMessagePartialStaysUntagged(t *testing.T) {
-	src, dst := setupGritRepos(t)
+// TestStripMessagePartialIsStripped pins that strip-message rules apply to a
+// partially converged commit like to any other: its message must not leak.
+func TestStripMessagePartialIsStripped(t *testing.T) {
+	rule := "strip-message:^[ab].txt$"
+	src, dst, srcSpec, dstSpec := syncedPair(t, map[string]string{"base.txt": "v1"}, rule)
 
-	srcSpec := src.bare + ",proj/," + testBranch
-	dstSpec := dst.bare + ",," + testBranch
-
-	src.write("proj/base.txt", "v1")
-	src.commit("first commit")
-	src.push()
-	src.gritSync(dst, "-push", srcSpec, dstSpec)
-	dst.pull()
-
-	// gen/a.txt arrives at the destination directly; the source commit
-	// modifies it and adds gen/b.txt. Every path matches the
-	// strip-message rule, and half the diffs converge.
+	// a.txt arrives at the destination directly; the source commit adds it
+	// together with b.txt. Every path matches the strip-message rule, and
+	// half the diffs converge.
 	dst.write("a.txt", "A2\n")
 	dst.commit("destination receives a.txt directly")
 	dst.push()
@@ -686,20 +672,17 @@ func TestStripMessagePartialStaysUntagged(t *testing.T) {
 	src.commit("gen update")
 	src.push()
 
-	out := gritOutput(t, src.gritBin, srcSpec, dstSpec,
-		"strip-message:^gen/")
-	if !strings.Contains(out, "skipping converged") {
+	out := gritOutputStrict(t, src.gritBin, srcSpec, dstSpec, rule)
+	if !strings.Contains(out, "1 of 2 diffs already converged") {
 		t.Fatalf("converged half was not pruned:\n%s", out)
-	}
-	if !strings.Contains(out, "remain re-examinable") {
-		t.Fatalf("partial commit was not kept re-examinable:\n%s", out)
 	}
 	dst.pull()
 
-	tip := strings.TrimSpace(dst.gitOut("log", "-1", "--format=%B"))
-	if strings.Contains(tip, "fbshipit-source-id:") || strings.Contains(tip, "Commit message stripped.") {
-		t.Fatalf("partially-pruned commit landed tagged or stripped: %q", tip)
+	tip := dst.gitOut("log", "-1", "--format=%B")
+	if strings.Contains(tip, "gen update") || !strings.Contains(tip, "Commit message stripped.") {
+		t.Fatalf("message was not stripped: %q", tip)
 	}
+	requireTag(t, dst, srcHead(src))
 	if got := dstRead(t, dst.dir, "b.txt"); got != "B\n" {
 		t.Fatalf("surviving half did not land: %q", got)
 	}

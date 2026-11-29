@@ -10,7 +10,6 @@ package git
 
 import (
 	"bytes"
-	"context"
 	"crypto"
 	_ "crypto/sha1"
 	"crypto/sha256"
@@ -21,20 +20,14 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/grailbio/base/digest"
 	"github.com/grailbio/base/flock"
 	"github.com/grailbio/base/log"
 )
-
-// ErrStaleCloneCache reports that a clone cache held state that could
-// not be preserved and was removed; Open recovers by recloning.
-var ErrStaleCloneCache = errors.New("stale clone cache discarded")
 
 // Dir is the directory in which git checkouts are made. It resolves to
 // the OS temporary location by default, so caches are ephemeral and
@@ -91,56 +84,6 @@ type Repo struct {
 	preserve   bool
 }
 
-// Open returns a repo representing the provided git remote url, branch, and
-// prefix within the repository. The prefix is interpreted to provide
-// a "view" into the git repository: all operations apply only to
-// this prefix. The clone is a read-through cache of the remote: nothing
-// is ever pushed from it, so its local state is always discarded in
-// favor of the remote tip. Use OpenDestination for repositories whose
-// local commits grit itself creates and must preserve across runs.
-// Repositories are safe for concurrent operations across multiple uses
-// on the same machine.
-func Open(url, prefix, branch string) (*Repo, error) {
-	return open(url, prefix, branch, false)
-}
-
-// OpenDestination behaves like Open but marks the clone as a
-// synchronization destination: unpushed commits that grit authored (a
-// paused or manually continued am session) survive across runs, while
-// foreign unpushed state aborts loudly.
-func OpenDestination(url, prefix, branch string) (*Repo, error) {
-	return open(url, prefix, branch, true)
-}
-
-func open(url, prefix, branch string, preserve bool) (*Repo, error) {
-	os.MkdirAll(Dir, 0700)
-	path := CachePath(url, prefix, branch)
-	r := &Repo{url: url, root: path, prefix: prefix, branch: branch, preserve: preserve}
-	lock := flock.New(path + ".lock")
-	if err := lock.Lock(context.Background()); err != nil {
-		return nil, fmt.Errorf("lock %s: %v", path, err)
-	}
-	repo, err := r.openLocked()
-	if errors.Is(err, ErrStaleCloneCache) {
-		// The stale directory was removed; rebuild the clone under the
-		// still-held lock and retry the open exactly once.
-		os.MkdirAll(r.root, 0777)
-		if _, cerr := r.git(nil, "clone", "--single-branch", "--branch", r.branch, r.url, r.root); cerr != nil {
-			lock.Unlock()
-			return nil, cerr
-		}
-		repo, err = r.openLocked()
-	}
-	if err != nil {
-		// Open failures release the lock; only success hands its
-		// lifetime to the caller (until Close).
-		lock.Unlock()
-		return nil, err
-	}
-	r.lock = lock
-	return repo, nil
-}
-
 // CheckPrefixCasing verifies that every component of the configured
 // prefix matches a path in HEAD's tree exactly. A component differing
 // only by letter case would silently select nothing on tree-level
@@ -155,7 +98,7 @@ func (r *Repo) CheckPrefixCasing(prefix string) error {
 		return nil
 	}
 	cur := ""
-	for _, part := range strings.Split(p, "/") {
+	for part := range strings.SplitSeq(p, "/") {
 		var args []string
 		if cur == "" {
 			args = []string{"-c", "core.quotePath=false", "ls-tree", "-z", "--name-only", "HEAD"}
@@ -170,7 +113,7 @@ func (r *Repo) CheckPrefixCasing(prefix string) error {
 		}
 		var foldMatch string
 		found := false
-		for _, entry := range strings.Split(string(out), "\x00") {
+		for entry := range strings.SplitSeq(string(out), "\x00") {
 			if entry == "" {
 				continue
 			}
@@ -240,125 +183,6 @@ func isCaseMismatch(diffPath, prefix string) bool {
 	return string(diffRunes[:len(prefixRunes)]) != prefix
 }
 
-// openLocked performs the open while the repository's lock is held.
-func (r *Repo) openLocked() (*Repo, error) {
-	// Announce caches abandoned by the key derivation change (they were
-	// keyed by URL alone): paused sessions or resolved-but-unpushed work
-	// left there by older versions require manual attention before they
-	// are lost to cleanup. The notice fires at most once per process.
-	legacy := LegacyCachePath(r.url)
-	if legacy != r.root {
-		if _, err := os.Stat(legacy); err == nil && announceLegacy(legacy) {
-			log.Printf("note: legacy clone cache %s is no longer used; inspect it for paused sessions before deleting", legacy)
-		}
-	}
-
-	// Stat under the lock: another process may have created the clone
-	// while this one waited for it. A leftover directory that never
-	// became a git repository (crash mid-clone) is removed so the entry
-	// cannot wedge forever.
-	fresh := false
-	if _, statErr := os.Stat(r.root); statErr != nil {
-		if !os.IsNotExist(statErr) {
-			return nil, statErr
-		}
-		fresh = true
-	} else if _, gitErr := os.Stat(filepath.Join(r.root, ".git")); gitErr != nil {
-		if !os.IsNotExist(gitErr) {
-			return nil, gitErr
-		}
-		if err := os.RemoveAll(r.root); err != nil {
-			return nil, err
-		}
-		fresh = true
-		log.Printf("removed incomplete clone cache %s left by an interrupted run", r.root)
-	}
-	if fresh {
-		os.MkdirAll(r.root, 0777)
-		// Clone the configured branch itself: a plain --single-branch
-		// clone checks out the remote's default branch, which leaves
-		// refs/heads/<branch> missing whenever the configuration names
-		// a different branch and breaks every later local operation
-		// against it.
-		if _, err := r.git(nil, "clone", "--single-branch", "--branch", r.branch, r.url, r.root); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := r.git(nil, "fetch", "origin", r.branch); err != nil {
-		return nil, err
-	}
-	// Capture the remote tip now: any later fetch (e.g. object seeding)
-	// overwrites FETCH_HEAD, and nothing re-reads FETCH_HEAD afterwards
-	// (the originHead snapshot serves the preservation gate below and
-	// main's push-time gate), so the overwrite is harmless, which keeps
-	// grit compatible with git versions lacking --no-write-fetch-head.
-	originHead, err := r.RevParse("FETCH_HEAD")
-	if err != nil {
-		return nil, err
-	}
-	r.originHead = originHead
-	touchHeartbeat(r.root)
-	// Destination clones preserve work that must survive across grit
-	// invocations: a paused git am session awaiting conflict resolution,
-	// and commits that a continued session has already created but that
-	// have not been pushed yet. Every such commit is authored by grit,
-	// carrying a shipit id or a convergence-pruned marker verified per
-	// commit, and discarding it would destroy manually resolved work.
-	// HEAD that is merely behind the remote tip is the normal case and
-	// gets reset. Source clones are read-through caches: their local
-	// state (including anything left behind by -linearize or a stray
-	// session) is always discarded in favor of the remote tip, as is
-	// the state of a freshly created clone, which simply starts wherever
-	// the remote's default branch points and may be unrelated to the
-	// configured branch.
-	if r.preserve && !fresh {
-		inProgress, err := r.InProgressAM()
-		if err != nil {
-			return nil, err
-		}
-		if inProgress {
-			log.Printf("resuming interrupted git am session in %s", r.root)
-			return r, nil
-		}
-		head, err := r.Head()
-		if err != nil {
-			return nil, err
-		}
-		ahead, err := r.IsAncestor(head, r.originHead)
-		if err != nil {
-			return nil, err
-		}
-		if !ahead {
-			authored, err := r.PreservedTailIsGritAuthored(r.originHead)
-			if err != nil {
-				return nil, err
-			}
-			if authored {
-				log.Printf("preserving %s: local commits from a resolved session have not been pushed yet", r.root)
-				return r, nil
-			}
-			// Not connected to the remote tip and not entirely
-			// grit-authored: either a foreign history or a stale
-			// grit-only lineage stranded by an out-of-band rewrite.
-			// The former must never be published; the latter is fully
-			// re-derivable from the authoritative source. Both resolve
-			// by discarding the disposable cache and recloning, which
-			// cannot lose anything not already on the remote or in the
-			// source repository.
-			log.Printf("%s holds unpushed commits without grit authorship markers and does not descend from the remote tip; discarding stale clone cache and recloning", r.root)
-			if err := os.RemoveAll(r.root); err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("%w: %s", ErrStaleCloneCache, r.root)
-		}
-	}
-	_, _ = r.git(nil, "am", "--abort")
-	if _, err := r.git(nil, "reset", "--hard", r.originHead); err != nil {
-		return nil, err
-	}
-	return r, nil
-}
-
 // InProgressAM reports whether a git am session is paused in the
 // repository, awaiting conflict resolution.
 func (r *Repo) InProgressAM() (bool, error) {
@@ -415,18 +239,16 @@ func (r *Repo) HasCommonAncestor(a, b string) (bool, error) {
 // RevListExcluding returns the digests of commits reachable from tip but not
 // reachable from any of the excluded revisions.
 func (r *Repo) RevListExcluding(tip string, exclude ...string) ([]string, error) {
-	args := append([]string{"rev-list", tip, "--not"}, exclude...)
-	out, err := r.git(nil, args...)
+	return r.RevList(append([]string{tip, "--not"}, exclude...)...)
+}
+
+// RevList returns the digests "git rev-list" reports for the arguments.
+func (r *Repo) RevList(args ...string) ([]string, error) {
+	out, err := r.git(nil, append([]string{"rev-list"}, args...)...)
 	if err != nil {
 		return nil, err
 	}
-	var commits []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line != "" {
-			commits = append(commits, line)
-		}
-	}
-	return commits, nil
+	return strings.Fields(string(out)), nil
 }
 
 // OriginHead returns the digest of the repository's remote tip for the
@@ -436,94 +258,6 @@ func (r *Repo) RevListExcluding(tip string, exclude ...string) ([]string, error)
 // fails loudly rather than silently.
 func (r *Repo) OriginHead() string {
 	return r.originHead
-}
-
-var ownLineShipitIDRe = regexp.MustCompile(`(?m)^\s*(?:fb)?shipit-source-id: ([a-z0-9]+)\r?$`)
-
-var ownLineGritTagRe = regexp.MustCompile(`(?m)^fbshipit-source-id: ([a-z0-9]+)\r?$`)
-
-// OwnLineShipitIDs returns the shipit source ids recorded on their own
-// lines in the commit message, the form grit writes. Matching anywhere
-// in the body would let prose that quotes an id be mistaken for one;
-// Log dedents four-space-indented lines, so indented
-// quotations of ids remain an accepted residual ambiguity shared with
-// ShipitID.
-func (c *Commit) OwnLineShipitIDs() []string {
-	var ids []string
-	for _, match := range ownLineShipitIDRe.FindAllStringSubmatch(c.Body, -1) {
-		ids = append(ids, match[1])
-	}
-	return ids
-}
-
-// OwnLineGritTagIDs returns the subset of ids written flush-left with
-// the fb prefix, the exact serialization grit emits. Safety decisions
-// about grit-authored state use this stricter form: prose quotations
-// are conventionally indented or unprefixed, and a false positive here
-// would publish foreign state.
-func (c *Commit) OwnLineGritTagIDs() []string {
-	var ids []string
-	for _, match := range ownLineGritTagRe.FindAllStringSubmatch(c.Body, -1) {
-		ids = append(ids, match[1])
-	}
-	return ids
-}
-
-var ownLineConvergenceMarkerRe = regexp.MustCompile(`(?m)^grit-convergence-pruned: ([0-9]+)/([0-9]+)\r?$`)
-
-// OwnLineConvergenceMarkers reports the convergence-pruned markers grit
-// writes on commits whose converged diffs were deliberately left
-// untagged, the second serialization the authorship gates accept.
-// Each entry is the clean "old/new" id pair; line-ending bytes never
-// leak into the returned values, matching OwnLineShipitIDs and
-// OwnLineGritTagIDs.
-func (c *Commit) OwnLineConvergenceMarkers() []string {
-	var markers []string
-	for _, match := range ownLineConvergenceMarkerRe.FindAllStringSubmatch(c.Body, -1) {
-		markers = append(markers, match[1]+"/"+match[2])
-	}
-	return markers
-}
-
-// PreservedTailIsGritAuthored reports whether every commit between the
-// provided origin tip and HEAD is state grit itself created: carrying
-// either a shipit source id or a convergence-pruned marker. The origin
-// tip must be an ancestor of HEAD; a tail sharing only a deeper merge
-// base has diverged from the remote tip and can never be pushed (every
-// push fails non-fast-forward), so it reports false like any other
-// unpreservable lineage rather than deferring the loss to a doomed
-// push cycle. Unrelated histories report false as well: nothing held
-// locally descends from such a tip.
-func (r *Repo) PreservedTailIsGritAuthored(originHead string) (bool, error) {
-	mbOut, err := r.git(nil, "merge-base", originHead, "HEAD")
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			// Unrelated histories: nothing local descends from the
-			// remote tip.
-			return false, nil
-		}
-		if _, rerr := r.git(nil, "cat-file", "-e", originHead); rerr != nil {
-			// The tip object is absent here (never fetched): nothing
-			// local can descend from it, so this is disjointness, not
-			// a failure worth surfacing.
-			return false, nil
-		}
-		return false, err
-	}
-	if mb := strings.TrimSpace(string(mbOut)); mb != originHead {
-		return false, nil
-	}
-	commits, err := r.LogIgnoringPrefix(originHead + "..HEAD")
-	if err != nil {
-		return false, err
-	}
-	for _, c := range commits {
-		if len(c.OwnLineGritTagIDs()) == 0 && len(c.OwnLineConvergenceMarkers()) == 0 {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // Head returns the digest of the commit HEAD refers to.
@@ -549,15 +283,20 @@ func (r *Repo) RevParse(rev string) (string, error) {
 // filesystem's case sensitivity; an incoming addition colliding with an
 // untracked leftover instead fails loudly at application time.
 func (r *Repo) HeadEntry(path string) (digest, mode string, err error) {
+	return r.EntryAt("HEAD", path)
+}
+
+// EntryAt behaves like HeadEntry for the tree of an arbitrary revision.
+func (r *Repo) EntryAt(rev, path string) (digest, mode string, err error) {
 	// :(literal) disables pathspec globbing so metacharacters in file
 	// names cannot alias sibling entries; tree reads are case-exact and
 	// reflect committed state only.
-	out, err := r.git(nil, "ls-tree", "-z", "HEAD", "--", ":(literal)"+path)
+	out, err := r.git(nil, "ls-tree", "-z", rev, "--", ":(literal)"+path)
 	if err != nil {
 		return "", "", err
 	}
 	var lines []string
-	for _, line := range strings.Split(string(out), "\x00") {
+	for line := range strings.SplitSeq(string(out), "\x00") {
 		if line != "" {
 			lines = append(lines, line)
 		}
@@ -566,7 +305,7 @@ func (r *Repo) HeadEntry(path string) (digest, mode string, err error) {
 		return zeroBlob, "", nil
 	}
 	if len(lines) > 1 {
-		return "", "", fmt.Errorf("path %s is ambiguous in HEAD's tree (%d entries)", path, len(lines))
+		return "", "", fmt.Errorf("path %s is ambiguous in the tree of %s (%d entries)", path, rev, len(lines))
 	}
 	fields := strings.Fields(strings.SplitN(lines[0], "\t", 2)[0])
 	if len(fields) < 3 {
@@ -665,35 +404,6 @@ func (r *Repo) LogIgnoringPrefix(args ...string) ([]*Commit, error) {
 		return nil, err
 	}
 	return parseCommits(r, out)
-}
-
-func parseCommits(r *Repo, out []byte) (commits []*Commit, err error) {
-	err = foreach(out, "commit", func(commit []byte) error {
-		c := &Commit{repo: r}
-		headers := scan(&commit, "\n")
-		digest := scanLine(&headers)
-		digest = bytes.TrimPrefix(digest, []byte("commit "))
-		var err error
-		c.Digest, err = SHA1.Parse(string(digest))
-		if err != nil {
-			return fmt.Errorf("invalid commit digest %v: %v", digest, err)
-		}
-		for headers != nil {
-			line := scanLine(&headers)
-			keyval := strings.SplitN(string(line), ":", 2)
-			if len(keyval) != 2 {
-				return fmt.Errorf("malformed commit header %q for commit %s", line, c.Digest)
-			}
-			key, val := keyval[0], keyval[1]
-			val = strings.TrimLeftFunc(val, unicode.IsSpace)
-			c.Headers = append(c.Headers, Header{key, val})
-		}
-		commit = bytes.TrimPrefix(commit, []byte("    "))
-		c.Body = string(bytes.Replace(commit, []byte("\n    "), []byte("\n"), -1))
-		commits = append(commits, c)
-		return nil
-	})
-	return
 }
 
 var (
@@ -1127,43 +837,4 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-// Header is a commit header.
-type Header struct{ K, V string }
-
-// Commit represents a single commit.
-type Commit struct {
-	// Digest is the git hash for the commit.
-	Digest digest.Digest
-	// Headers is the set of headers present in the commit.
-	Headers []Header
-	// Body is the commit message.
-	Body string
-
-	repo *Repo
-}
-
-var shipitRe = regexp.MustCompile(`(?:fb)?shipit-source-id: ([a-z0-9]+)`)
-
-// ShipitID returns the shipit ID, if any.
-func (c *Commit) ShipitID() (ids []string) {
-	for _, g := range shipitRe.FindAllStringSubmatch(c.Body, -1) {
-		if len(g) != 2 {
-			log.Fatalf("invalid commit %s (%+v)", c, g)
-			panic("not reached")
-		}
-		ids = append(ids, g[1])
-	}
-	return
-}
-
-// String returns a "one-line" commit message.
-func (c *Commit) String() string {
-	return fmt.Sprintf("%s: %s", c.Digest.Short(), c.Title())
-}
-
-// Title returns the commit's title (the first line of its body).
-func (c *Commit) Title() string {
-	return strings.SplitN(c.Body, "\n", 2)[0]
 }

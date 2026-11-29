@@ -5,6 +5,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/grailbio/base/log"
@@ -101,11 +105,126 @@ func dropForeignMergedAncestry(src *git.Repo, commits []*git.Commit, srcAnchor, 
 	return kept
 }
 
+// viewScope identifies the view a run mirrors, the pair of source and
+// destination prefixes, within a destination that may mirror several. The
+// source repository itself is identified by the ids it resolves. The scope is
+// a digest so that private source paths are not published verbatim.
+func viewScope(srcPrefix, dstPrefix string) string {
+	return scopeDigest(strings.Trim(srcPrefix, "/"), strings.Trim(dstPrefix, "/"))
+}
+
+// lineScope identifies the line of history a run extends: its view of a pair
+// of branches. Statements about everything preceding a source commit hold
+// along that line only: messages travel between the branches of a destination
+// by cherry-pick, without the commits that preceded theirs.
+func lineScope(view, srcBranch, dstBranch string) string {
+	return scopeDigest(view, srcBranch, dstBranch)
+}
+
+func scopeDigest(fields ...string) string {
+	h := sha256.New()
+	for _, field := range fields {
+		fmt.Fprintf(h, "%d:%s", len(field), field)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+// candidateCommits returns the commits of a source revision range that affect
+// the repository's prefix, children first. Path limited history alone would
+// hide merges matching their only in-range parent: a side branch discarding
+// mainline work that was synchronized before ("-s ours") is such a merge, and
+// its discard must replicate like any other.
+func candidateCommits(src *git.Repo, revs string) ([]*git.Commit, error) {
+	commits, err := src.Log(revs, "--topo-order", "--full-history")
+	if err != nil {
+		return nil, err
+	}
+	known := make(map[string]*git.Commit, len(commits))
+	for _, c := range commits {
+		known[c.Digest.Hex()] = c
+	}
+	merges, err := src.MergesInScope(revs)
+	if err != nil {
+		return nil, err
+	}
+	var hidden []string
+	for _, id := range merges {
+		if known[id] == nil {
+			hidden = append(hidden, id)
+		}
+	}
+	if len(hidden) == 0 {
+		return commits, nil
+	}
+	all, err := src.LogIgnoringPrefix(revs, "--merges")
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range all {
+		if slices.Contains(hidden, c.Digest.Hex()) {
+			known[c.Digest.Hex()] = c
+		}
+	}
+	order, err := src.RevList(revs, "--topo-order")
+	if err != nil {
+		return nil, err
+	}
+	commits = commits[:0]
+	for _, id := range order {
+		if c := known[id]; c != nil {
+			commits = append(commits, c)
+		}
+	}
+	return commits, nil
+}
+
+// uncoveredSources returns the commits of srcBranch after the resume revision
+// that no converged source commit recorded along this line of history covers.
+// Commits are dealt with in topological order, so such a record accounts for
+// all of its ancestors as well. Tags account for their own commit only: they
+// also reach a destination branch through cherry-picks, which say nothing
+// about what preceded the picked commit.
+func uncoveredSources(src, dst *git.Repo, line, resumeID, srcBranch string) (map[string]bool, error) {
+	var exclude []string
+	if resumeID != "" {
+		exclude = append(exclude, resumeID)
+	}
+	revs, err := src.RevListExcluding(srcBranch, exclude...)
+	if err != nil {
+		return nil, err
+	}
+	uncovered := make(map[string]bool, len(revs))
+	for _, id := range revs {
+		uncovered[id] = true
+	}
+	commits, err := dst.LogIgnoringPrefix("--grep=^grit-converged-source-id: ")
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range commits {
+		for _, id := range c.OwnLineConvergedIDs(line) {
+			if !uncovered[id] {
+				continue
+			}
+			covered, err := src.RevListExcluding(id, exclude...)
+			if err != nil {
+				return nil, err
+			}
+			for _, id := range covered {
+				delete(uncovered, id)
+			}
+			exclude = append(exclude, id)
+		}
+	}
+	return uncovered, nil
+}
+
 // processedSourceIDs returns the set of shipit source ids recorded in
-// the destination repository's history. Only ids of at least seven
+// the destination repository's history, other than by empty anchors bound
+// to a different view. Only ids of at least seven
 // characters are trusted, mirroring strip-commit's minimum: shorter ids
 // would exclude disproportionately large slices of the digest space.
-func processedSourceIDs(dst *git.Repo) (map[string]bool, error) {
+func processedSourceIDs(dst *git.Repo, view string) (map[string]bool, error) {
 	// Tag state is message-level; a prefix pathspec would silently empty
 	// the set whenever the prefix subtree is absent from the worktree,
 	// defeating exactly-once exclusion and degrading to full replays.
@@ -115,6 +234,9 @@ func processedSourceIDs(dst *git.Repo) (map[string]bool, error) {
 	}
 	processed := make(map[string]bool)
 	for _, c := range commits {
+		if scopes := c.OwnLineAnchorScopes(); len(scopes) > 0 && !slices.Contains(scopes, view) {
+			continue
+		}
 		for _, id := range c.OwnLineShipitIDs() {
 			if len(id) >= 7 {
 				processed[id] = true

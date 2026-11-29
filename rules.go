@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/joeycumines/grit/git"
@@ -46,7 +47,7 @@ func parseRewriteRule(rule string) (r rewriteRule, err error) {
 
 func (r *rewriteRule) rewrite(diff []byte) []byte {
 	result := bytes.Buffer{}
-	for _, line := range bytes.Split(diff, []byte("\n")) {
+	for line := range bytes.SplitSeq(diff, []byte("\n")) {
 		line = r.oldRe.ReplaceAll(line, r.new)
 		result.Write(line)
 		result.WriteByte('\n')
@@ -131,6 +132,52 @@ func (r rules) rewriteDiff(diff *git.Diff) {
 			diff.Body = r.rewrite(diff.Body)
 		}
 	}
+}
+
+// gitlinkMode is the tree entry mode of a submodule, whose digest names a
+// commit rather than a blob.
+const gitlinkMode = "160000"
+
+// binarySniffLen is the prefix git inspects for NUL bytes when deciding
+// whether content is binary.
+const binarySniffLen = 8000
+
+// rewriteContent applies the ruleset's rewrite rules to complete file
+// content, producing what rewriteDiff yields for a diff adding every line:
+// rules see each line behind its "+" marker. Binary content is never
+// rewritten.
+func (r rules) rewriteContent(path string, content []byte) []byte {
+	if bytes.IndexByte(content[:min(len(content), binarySniffLen)], 0) >= 0 {
+		return content
+	}
+	lines := bytes.Split(content, []byte{'\n'})
+	for i, line := range lines {
+		if i == len(lines)-1 && len(line) == 0 {
+			break // the terminator of the last line, not a line
+		}
+		line = append([]byte{'+'}, line...)
+		for _, rule := range r.rewrite {
+			if rule.pathRe.MatchString(path) {
+				line = rule.oldRe.ReplaceAll(line, rule.new)
+			}
+		}
+		lines[i] = bytes.TrimPrefix(line, []byte{'+'})
+	}
+	return bytes.Join(lines, []byte{'\n'})
+}
+
+// recordsView returns whether the provided destination commit is an anchor of
+// the view: it changes applicable paths, or is an empty anchor bound to the
+// view or to none at all, as written by hand or by earlier versions.
+func (r rules) recordsView(c *git.Commit, dst *git.Repo, view string) (bool, error) {
+	applies, err := r.isCommitApplicable(c, dst, dst.Prefix())
+	if err != nil || applies {
+		return applies, err
+	}
+	if scopes := c.OwnLineAnchorScopes(); len(scopes) > 0 && !slices.Contains(scopes, view) {
+		return false, nil
+	}
+	return dst.PatchIsEmpty(c.Digest.Hex())
 }
 
 // isCommitApplicable returns whether the provided commit is non-empty

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -235,8 +236,8 @@ func TestPrefixPatchApply(t *testing.T) {
 	if got, want := len(commits), 2; got != want {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	for i := len(commits) - 1; i >= 0; i-- {
-		patch, err := src.Patch(commits[i].Digest, "pfx/")
+	for _, commit := range slices.Backward(commits) {
+		patch, err := src.Patch(commit.Digest, "pfx/")
 		if err != nil {
 			t.Fatal(err)
 		}

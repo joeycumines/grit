@@ -22,12 +22,16 @@ var fullCommitIDRe = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 const pausedAMContextFile = "grit-context"
 
+// mailSourceRe matches the envelope line Patch.Write opens every patch with,
+// which git am retains verbatim in its session state.
+var mailSourceRe = regexp.MustCompile(`^From ([0-9a-f]{40}|[0-9a-f]{64}) `)
+
 // ResolveEmptyAM records the current grit-authored patch as an empty commit
-// and clears the paused git am session. The index and tracked worktree must
-// already be resolved and match HEAD; this prevents the operation from
-// silently discarding a real resolution. The source commit must be reachable
-// from the selected source branch.
-func (r *Repo) ResolveEmptyAM(source *Repo, contextID string) error {
+// bound to the provided view scope and clears the paused git am session. The
+// index and tracked worktree must already be resolved and match HEAD; this
+// prevents the operation from silently discarding a real resolution. The
+// source commit must be reachable from the selected source branch.
+func (r *Repo) ResolveEmptyAM(source *Repo, contextID, scope string) error {
 	if source == nil {
 		return errors.New("source repository is required to resolve an empty patch")
 	}
@@ -107,11 +111,28 @@ func (r *Repo) ResolveEmptyAM(source *Repo, contextID string) error {
 	if err != nil {
 		return err
 	}
-	tags := ownLineGritTagRe.FindAllSubmatch(message, -1)
-	if len(tags) != 1 || !fullCommitIDRe.Match(tags[0][1]) {
-		return fmt.Errorf("cannot record an empty resolution: current patch is not a single tagged Grit patch")
+	mail, err := r.amStateFile("0001")
+	if err != nil {
+		return err
 	}
-	sourceID := string(tags[0][1])
+	var mailID string
+	if m := mailSourceRe.FindSubmatch(mail); m != nil {
+		mailID = string(m[1])
+	}
+	var sourceID string
+	tags := ownLineGritTagRe.FindAllSubmatch(message, -1)
+	switch {
+	case len(tags) == 1 && string(tags[0][1]) == mailID:
+		sourceID = mailID
+	case len(tags) == 0 && mailID != "" && ownLineConvergenceMarkerRe.Match(message):
+		// Earlier versions paused partially converged patches untagged;
+		// the envelope still names the source commit.
+		sourceID = mailID
+		message = []byte(AppendTrailers(string(message), SourceTrailer(sourceID)))
+	default:
+		return fmt.Errorf("cannot record an empty resolution: current patch is not a Grit patch naming a single source commit")
+	}
+	message = []byte(AppendTrailers(string(message), EmptyAnchorTrailer(scope)) + "\n")
 	resolvedSourceID, err := source.RevParse(sourceID + "^{commit}")
 	if err != nil {
 		return fmt.Errorf("source commit %s for paused patch is not available in the selected source: %w", sourceID, err)
@@ -151,13 +172,9 @@ func (r *Repo) ResolveEmptyAM(source *Repo, contextID string) error {
 		}
 	}
 	if !hasMarker {
-		commit, err := r.gitEnv(authorEnv, message, "commit-tree", indexTreeID, "-p", head)
+		markerHead, err = r.commitTree(authorEnv, string(message), indexTreeID, head)
 		if err != nil {
 			return fmt.Errorf("create empty synchronization commit: %w", err)
-		}
-		markerHead = strings.TrimSpace(string(commit))
-		if markerHead == "" {
-			return fmt.Errorf("create empty synchronization commit returned no commit id")
 		}
 		parent, err := r.RevParse(markerHead + "^")
 		if err != nil {
@@ -173,7 +190,7 @@ func (r *Repo) ResolveEmptyAM(source *Repo, contextID string) error {
 		if !empty {
 			return fmt.Errorf("synchronization commit %s unexpectedly changes files", markerHead)
 		}
-		if _, err := r.git(nil, "update-ref", "-m", "grit: record empty patch resolution "+sourceID, "HEAD", markerHead, head); err != nil {
+		if err := r.advanceHead("grit: record empty patch resolution "+sourceID, markerHead, head); err != nil {
 			return fmt.Errorf("advance HEAD to empty synchronization commit: %w", err)
 		}
 	}

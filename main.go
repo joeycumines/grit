@@ -30,16 +30,20 @@
 // Merge commits in the source history are replicated as well. Each
 // merge is reconciled at its position in the topological order, after
 // all of its ancestors' changes have been applied: the state the
-// merge's own tree records for the paths it touches is written to the
+// merge's own tree records for the paths it settles is written to the
 // destination, and whatever differs from that state is applied as an
-// ordinary corrective commit tagged with the merge's digest. This
-// replicates content that no patch can express on its own, such as
-// hand-resolved conflict results ("evil merges") and the discards of
-// merges made with "-s ours". A merge whose result matches the
-// already-replicated state creates no commit at all. Convergence cuts
-// both ways: a competing destination-side edit on a path the merge
-// resolves is superseded rather than paused, while edits on paths the
-// merge's ancestor commits touch pause through their own application.
+// ordinary corrective commit tagged with the merge's digest. A merge
+// settles hand-resolved content ("evil merges"), paths both sides changed,
+// and paths whose changes it discards, as merges made with "-s ours" do,
+// none of which a patch can express on its own. Paths it takes unchanged from
+// the only side that touched them were replicated through that side's own
+// commits. A merge whose result matches the already-replicated state creates
+// no commit at all. Convergence cuts both ways: a competing destination-side
+// edit on a path the merge settles is superseded rather than paused, while
+// edits on paths its ancestor commits touch pause through their own
+// application, and stay as resolved. Edits made after a merge was considered
+// are left alone.
+//
 // Because reconciliation enforces the merged tree's content, a "-s subtree"
 // merge whose structural relocation crosses the configured prefix is
 // out of scope: its relocated layout cannot be expressed by prefix
@@ -53,7 +57,8 @@
 // even when the upstream history branches and merges. The rewrite is
 // recomputed from the remote at the start of each run, applied only
 // to the cached clone, and never pushed: the source repository itself
-// is left untouched.
+// is left untouched. Rewriting changes the identity of every commit behind
+// a merge, so the flag should be used consistently across runs.
 //
 // # Incremental synchronization
 //
@@ -66,6 +71,26 @@
 // --allow-unrelated-histories", are excluded from that enumeration:
 // their patches assume parent states the destination never held, so
 // they are replicated only through the merges' own reconciliation.
+//
+// Every landed commit carries a "fbshipit-source-id" trailer accounting for
+// its source commit, which is not applied again, whatever the destination does
+// with its changes later. Changes the destination already holds are not
+// copied. A commit that loses only some of its changes this way says so in a
+// "grit-convergence-pruned" trailer. Commits and merges that lose all of them
+// create no commit, and are recorded by a "grit-converged-source-id" trailer
+// on the next commit the run lands, on its last one, or on a single empty
+// commit if it lands none. That trailer accounts for the named commit and all
+// of its ancestors, along the pair of branches it was recorded for. The empty
+// commit's "grit-empty-anchor" trailer binds it to the prefixes it was
+// recorded for, since a destination may mirror several.
+//
+// # Conflicts
+//
+// A patch that conflicts pauses the run in the destination clone for manual
+// resolution. Conclude it with "git am --continue", or restore the clone to
+// HEAD and rerun with -resolve-empty to record the patch without changing the
+// destination; both are final. "git am --abort" and "git am --skip" record
+// nothing, and the next run applies the patch again.
 //
 // # Rules
 //
@@ -143,6 +168,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/grailbio/base/log"
@@ -153,6 +179,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
 	grit src dst rules...
 	grit -push src dst rules...
+	grit -resolve-empty src dst rules...
 	grit -dump src dst rules`)
 	flag.PrintDefaults()
 	os.Exit(2)
@@ -165,7 +192,7 @@ func main() {
 	push := flag.Bool("push", false, "push applied changes to the destination repository's remote")
 	configs := flag.String("config", "", "comma-separated key-value pairs that should be passed to git")
 	linearize := flag.Bool("linearize", false, "rewrite the cached source clone to a single-parent history before copying commits; the source repository is left untouched")
-	resolveEmpty := flag.Bool("resolve-empty", false, "record a paused tagged Grit patch as empty after staging a no-op resolution")
+	resolveEmpty := flag.Bool("resolve-empty", false, "record the paused Grit patch as an empty commit once every tracked change is restored to HEAD, then resume")
 	flag.Usage = usage
 	flag.Parse()
 	if flag.NArg() < 2 {
@@ -252,7 +279,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("open %s: %v", url, err)
 		}
-		for _, kv := range strings.Split(*configs, ",") {
+		for kv := range strings.SplitSeq(*configs, ",") {
 			if kv == "" {
 				continue
 			}
@@ -277,40 +304,34 @@ func main() {
 	defer src.Close()
 	defer dst.Close()
 
+	// A paused session takes priority over everything else: no work may be
+	// done, let alone decisions made, while resolution is outstanding. Dump
+	// mode applies nothing, pushes nothing, and previews the unpruned
+	// candidate set, so it may proceed for read-only inspection even
+	// mid-pause. Only -resolve-empty, below, concludes a session itself.
+	if !*dump && !*resolveEmpty {
+		if inProgress, err := dst.InProgressAM(); err != nil {
+			log.Fatal(err)
+		} else if inProgress {
+			log.Printf("conflict resolution is still pending in %s", dst.RepoRoot())
+			logPauseGuidance(dst.RepoRoot())
+			log.Fatalf("session for this source/destination configuration is paused")
+		}
+	}
+
 	if *linearize {
 		if err := src.Linearize(); err != nil {
 			log.Fatalf("linearize %s: %v", src, err)
 		}
 	}
 
+	view := viewScope(srcPrefix, dstPrefix)
+	line := lineScope(view, srcBranch, dstBranch)
 	if *resolveEmpty {
-		if err := dst.ResolveEmptyAM(src, pausedContextID); err != nil {
+		if err := dst.ResolveEmptyAM(src, pausedContextID, view); err != nil {
 			log.Fatalf("resolve paused patch as empty: %v", err)
 		}
 		log.Print("empty synchronization commit is in place for the paused patch")
-	}
-
-	// A paused session takes priority over everything else: selection
-	// and convergence pruning must not make decisions while resolution
-	// is outstanding. Dump mode applies nothing, pushes nothing, and
-	// previews the unpruned candidate set, so it may proceed for
-	// read-only inspection even mid-pause.
-	if !*dump {
-		if inProgress, err := dst.InProgressAM(); err != nil {
-			log.Fatal(err)
-		} else if inProgress {
-			log.Printf("conflict resolution is still pending in %s", dst.RepoRoot())
-			log.Printf("  inspect:   git -C %s status", dst.RepoRoot())
-			log.Printf("             git -C %s am --show-current-patch=diff", dst.RepoRoot())
-			log.Printf("  resolve:   edit the conflicted files, then git -C %s add <files>", dst.RepoRoot())
-			log.Printf("             git -C %s am --continue   (or --abort to abandon the session)", dst.RepoRoot())
-			log.Printf("  no-op:     for a tagged patch, restore all tracked changes to HEAD, then re-run with -resolve-empty")
-			log.Printf("             use the same source, destination, config, rules, and linearize setting")
-			log.Printf("             untagged patches cannot use this option; it refuses tracked changes")
-			log.Printf("             that invocation resumes processing; -push pushes on success")
-			log.Printf("  regular:   after resolving with git am --continue, re-run this grit command")
-			log.Fatalf("session for this source/destination configuration is paused")
-		}
 	}
 
 	// Make the source repository's objects available in the destination
@@ -438,18 +459,12 @@ func main() {
 			}
 			continue
 		}
-		applies, err := rules.isCommitApplicable(last[0], dst, dst.Prefix())
+		// An empty anchor commit (a pure resume marker recording a source
+		// revision without any content change) is a valid synchronization
+		// point too, unless it is bound to another view.
+		accepted, err := rules.recordsView(last[0], dst, view)
 		if err != nil {
-			log.Fatalf("isCommitApplicable %s: %v", last[0], err)
-		}
-		accepted := applies
-		if !accepted {
-			// An empty anchor commit (a pure resume marker recording a
-			// source revision without any content change) is a valid
-			// synchronization point.
-			if empty, eerr := dst.PatchIsEmpty(last[0].Digest.Hex()); eerr == nil && empty {
-				accepted = true
-			}
+			log.Fatalf("recordsView %s: %v", last[0], err)
 		}
 		if accepted {
 			// A hand-tagged multi-id anchor can end with an id that
@@ -478,7 +493,7 @@ func main() {
 		// its ancestors, regardless of authorship dates or merges. Merge
 		// commits are included: each is reconciled at its topological
 		// position after all of its ancestors' changes have been applied.
-		commits, err = src.Log("--topo-order", "--full-history")
+		commits, err = candidateCommits(src, "HEAD")
 		if err != nil {
 			log.Fatalf("log %s: %v", src, err)
 		}
@@ -505,7 +520,7 @@ func main() {
 		// which would otherwise hide commits whose prefix effect duplicates
 		// a surviving merge parent's tree. Merge commits themselves are
 		// included and reconciled at their topological position.
-		commits, err = src.Log(newestID+".."+srcBranch, "--topo-order", "--full-history")
+		commits, err = candidateCommits(src, newestID+".."+srcBranch)
 		if err != nil {
 			log.Fatalf("log %s: %v", src, err)
 		}
@@ -518,10 +533,12 @@ func main() {
 	// We also filter out commits that match any stripped commits.
 	raw := dropForeignMergedAncestry(src, commits, resumeID, srcBranch)
 	commits = nil
+	var copies []*git.Commit
 commitsLoop:
 	for _, commit := range raw {
 		if ids := commit.OwnLineShipitIDs(); len(ids) > 0 {
 			log.Printf("skipping %s: already carries shipit source id(s) %v", commit, ids)
+			copies = append(copies, commit)
 			continue commitsLoop
 		}
 		if rules.isStripped(commit) {
@@ -543,15 +560,22 @@ commitsLoop:
 	// with the same collision window the anchor walk has always
 	// accepted; new tags record the full digest. Ids shorter than seven
 	// characters are ignored outright, mirroring strip-commit's minimum.
-	processed, err := processedSourceIDs(dst)
+	// Records of converged commits exclude their ancestors along with them.
+	processed, err := processedSourceIDs(dst, view)
 	if err != nil {
 		log.Fatalf("processed source ids: %v", err)
 	}
+	uncovered, err := uncoveredSources(src, dst, line, resumeID, srcBranch)
+	if err != nil {
+		log.Fatalf("uncovered source commits: %v", err)
+	}
+	accounted := make(map[string]bool)
 	{
 		filtered := commits[:0]
 		for _, c := range commits {
-			if isProcessed(c.Digest.Hex(), processed) {
+			if id := c.Digest.Hex(); !uncovered[id] || isProcessed(id, processed) {
 				log.Printf("skipping already synchronized %s", c)
+				accounted[id] = true
 				continue
 			}
 			filtered = append(filtered, c)
@@ -574,92 +598,112 @@ commitsLoop:
 				"check the spelling of the prefix field", src, srcPrefix)
 		}
 	}
-	for i := len(commits) - 1; i >= 0; i-- {
-		c := commits[i]
+	frontier := convergenceFrontier{src: src, line: line}
+	converge := func(c *git.Commit) {
+		if *dump {
+			return
+		}
+		if err := frontier.add(c.Digest.Hex()); err != nil {
+			log.Fatalf("%s: record converged %s: %v", src, c.Digest.Hex()[:7], err)
+		}
+	}
+	// deliver tags the patch replicating c and applies it, or dumps it.
+	deliver := func(c *git.Commit, patch git.Patch, stripMessage bool, trailers ...string) {
+		tagPatch(&patch, stripMessage, append(trailers, frontier.trailers(c.Digest.Hex())...)...)
+		if *dump {
+			if err := patch.Write(os.Stdout); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		if !applyPatch(dst, src, patch, c, pausedContextID) {
+			converge(c)
+			return
+		}
+		ncommit++
+		head, err := dst.Head()
+		if err != nil {
+			log.Fatal(err)
+		}
+		frontier.settle(head)
+	}
+	contributed := contributions{
+		src: src, rules: rules, dstPrefix: dst.Prefix(), resumeID: resumeID,
+		memo:   make(map[string]map[string]bool),
+		copies: make(map[string]map[string]bool), deferred: make(map[string]bool),
+	}
+	for _, c := range copies {
+		if !uncovered[c.Digest.Hex()] {
+			continue
+		}
+		if err := contributed.addCopy(dst, c); err != nil {
+			log.Fatalf("%s: inspect copy %s: %v", src, c.Digest.Hex()[:7], err)
+		}
+	}
+	// Registering copies may have analyzed history without knowing them all.
+	clear(contributed.memo)
+	for _, c := range slices.Backward(commits) {
+
 		isMerge, err := src.IsMerge(c.Digest.Hex())
 		if err != nil {
 			log.Fatalf("%s: inspecting %s for merge parents: %v", src, c.Digest.Hex()[:7], err)
 		}
 		if isMerge {
+			settled, err := contributed.toReconcile(c.Digest.Hex(), srcBranch, accounted)
+			if err != nil {
+				log.Fatalf("%s: inspect merge %s: %v", src, c.Digest.Hex()[:7], err)
+			}
+			if len(settled) == 0 {
+				// Recognized again whenever re-examined, so it needs no
+				// record.
+				log.Printf("skipping converged merge %s: its parents account for all mirrored content", c)
+				if resumeID == "" && frontier.landed != "" {
+					// Initial synchronization replays unrelated histories
+					// alike, but the next run resumes within just one of
+					// them, to which this merge absorbs the others.
+					if unrelated, err := contributed.joinsUnrelated(c.Digest.Hex()); err != nil {
+						log.Fatalf("%s: inspect merge %s: %v", src, c.Digest.Hex()[:7], err)
+					} else if unrelated {
+						converge(c)
+						continue
+					}
+				}
+				if err := frontier.fold(c.Digest.Hex()); err != nil {
+					log.Fatalf("%s: record converged %s: %v", src, c.Digest.Hex()[:7], err)
+				}
+				continue
+			}
 			// Merge content cannot be serialized by format-patch; the
 			// merge is reconciled instead: its net effect at this
 			// topological position becomes an ordinary corrective patch.
-			patch, empty, err := reconcilePatch(src, dst, c)
+			// Convergence pruning is unnecessary here: only paths whose
+			// desired state differs from the destination tree appear. In
+			// dump mode that tree is the pre-run one, so a dump previews
+			// what this merge contributes relative to the untouched
+			// destination rather than to the state earlier dumps in the
+			// same run pretend to have reached.
+			patch, empty, err := reconcilePatch(src, dst, rules, c, settled)
 			if err != nil {
 				log.Fatalf("%s: reconcile merge %s: %v", src, c.Digest.Hex()[:7], err)
 			}
 			if empty {
 				log.Printf("skipping converged merge %s", c)
+				converge(c)
 				continue
 			}
-			// The same path rules gate merged content as gate regular
-			// commits: stripped paths never reach the destination, and
-			// rewrite rules transform what does. Convergence pruning is
-			// unnecessary here: TreeDiffs already emits only paths whose
-			// desired state differs from the destination tree.
-			var mdiffs []git.Diff
 			stripMessage := true
-		mdiffloop:
 			for _, diff := range patch.Diffs {
-				if match, re := rules.isPathStripped(diff.Path); match {
-					log.Debug.Printf("file %s matches rule %s: stripping", diff.Path, re)
-					continue mdiffloop
-				}
 				if match, _ := rules.isMessagePathStripped(diff.Path); !match {
 					stripMessage = false
 				}
-				rules.rewriteDiff(&diff)
-				mdiffs = append(mdiffs, diff)
 			}
-			if len(mdiffs) == 0 {
-				log.Printf("skipping merge %s: every changed path is stripped", c)
-				continue
-			}
-			total := len(patch.Diffs)
-			patch.Diffs = mdiffs
-			shipitTag := fmt.Sprintf("fbshipit-source-id: %s", patch.ID.Hex())
-			if pruned := total - len(mdiffs); pruned > 0 {
-				// A partially stripped merge stays untagged so it is
-				// re-examined if the rules change, mirroring regular
-				// convergence pruning; the marker documents why it
-				// carries no tag.
-				patch.Body += fmt.Sprintf("\ngrit-convergence-pruned: %d/%d", pruned, total)
-				log.Printf("%s: %d of %d merged paths stripped by rules; merge will remain re-examinable", c, pruned, total)
-			} else {
-				if patch.Body != "" {
-					patch.Body += "\n\n"
-				}
-				patch.Body += shipitTag
-				if stripMessage {
-					patch.Subject = "Stripped commit"
-					patch.Body = "Commit message stripped.\n\n" + shipitTag
-				}
-			}
-			if *dump {
-				// Unlike regular commits, the merge's diffs were already
-				// pruned against the pre-run destination tree, so a dump
-				// previews what this merge contributes relative to the
-				// untouched destination rather than to the state earlier
-				// dumps in the same run pretend to have reached.
-				if err := patch.Write(os.Stdout); err != nil {
-					log.Fatal(err)
-				}
-				continue
-			}
-			applyPatch(dst, src, patch, c, &ncommit, pausedContextID)
+			deliver(c, patch, stripMessage)
 			continue
 		}
 		patch, err := src.Patch(c.Digest, dst.Prefix())
 		if err != nil {
 			log.Fatalf("%s: patch %s: %v", src, c.Digest.Hex()[:7], err)
 		}
-		if patch.Body != "" {
-			patch.Body += "\n\n"
-		}
-		shipitTag := fmt.Sprintf("fbshipit-source-id: %s", patch.ID.Hex())
-		// The tag is attached after convergence pruning below: commits
-		// with pruned diffs must land untagged so they remain
-		// re-examinable.
 		// Apply filepath specific rules.
 		// Prefixes are already rewritten by the repo.
 		var diffs []git.Diff
@@ -682,97 +726,44 @@ commitsLoop:
 			log.Printf("skipping empty patch %s", patch.ID.Hex()[:7])
 			continue
 		}
-		// Drop diffs whose post-image already matches the destination:
-		// the change is present through another route (cherry-picks,
-		// direct merges), and applying it again would only conflict with
-		// itself. Commits whose diffs all drop are fully converged and
-		// are skipped without creating a destination commit; they carry
-		// no shipit tag, so they are simply re-examined (and re-pruned)
-		// on future runs until they become ancestors of an applied
-		// anchor. Convergence requires content and, when the diff
-		// declares one, mode to match; a pure mode change records no
-		// index line at all, so NewBlob reports !ok and such diffs are
-		// kept rather than pruned. Dump mode skips
-		// pruning entirely: it previews the unpruned candidate set from
-		// the source side only, since it cannot know the destination
+		// Commits whose diffs are all converged create no destination
+		// commit; they are recorded through the frontier instead. Dump mode
+		// skips pruning entirely: it previews the unpruned candidate set
+		// from the source side only, since it cannot know the destination
 		// state that a real run will have built up when it reaches each
 		// patch.
-		var kept []git.Diff
-		if *dump {
-			kept = diffs
-		} else {
-			for _, diff := range diffs {
-				// Rewritable paths are exempt from convergence pruning:
-				// the recorded post-image is pre-rewrite, while
-				// application materializes rewritten content, so blob
-				// equality would compare unrelated forms and either
-				// freeze un-rewritten content into the destination or
-				// miss legitimately converged rewrites.
-				if rules.mayRewrite(diff.Path) {
-					kept = append(kept, diff)
-					continue
-				}
-				newBlob, ok := diff.NewBlob()
-				if ok {
-					curBlob, curMode, err := dst.HeadEntry(diff.Path)
-					if err == nil && (curBlob == newBlob || (isZeroBlob(curBlob) && isZeroBlob(newBlob))) {
-						if newMode, ok := diff.NewMode(); !ok || newMode == curMode {
-							log.Printf("skipping converged %s in %s", diff.Path, c)
-							continue
-						}
-					}
-				}
-				kept = append(kept, diff)
+		kept := diffs
+		if !*dump {
+			if kept, err = pruneConverged(src, dst, rules, c, diffs); err != nil {
+				log.Fatalf("%s: prune converged diffs of %s: %v", src, c.Digest.Hex()[:7], err)
 			}
 		}
 		if len(kept) == 0 {
 			nskipped++
+			converge(c)
 			continue
 		}
-		// A partially pruned commit stays untagged for the same reason
-		// as the fully converged ones above: tagging would freeze the
-		// pruned half even if the destination later loses it. Each run
-		// re-examines it; kept diffs no-op through three-way
-		// application while pruned paths re-converge or resurface.
-		pruned := len(diffs) - len(kept)
-		tagged := pruned == 0
-		if tagged {
-			if patch.Body != "" {
-				patch.Body += "\n\n"
-			}
-			patch.Body += shipitTag
-		} else {
-			// Machine-checkable marker proving grit authored this
-			// untagged commit: the authorship gates accept either a
-			// shipit tag or this marker, and the count documents why
-			// the commit carries no tag.
-			patch.Body += fmt.Sprintf("\ngrit-convergence-pruned: %d/%d", pruned, len(diffs))
-			if !*dump {
-				log.Printf("%s: %d of %d diffs already converged; commit will remain re-examinable", c, pruned, len(diffs))
-			}
-		}
-		// Counts commits that actually moved the destination HEAD:
-		// am --3way may legitimately conclude "No changes -- Patch
-		// already applied" for a missed exclusion, creating no commit.
-		// Such misses self-heal on subsequent runs (the exclusion set
-		// grows from the tags that do land), so the imprecision is
-		// benign, and counting outcomes keeps untagged re-examinations
-		// from spamming empty pushes.
 		patch.Diffs = kept
-		if stripMessage && tagged {
-			patch.Subject = "Stripped commit"
-			patch.Body = "Commit message stripped.\n\n" + shipitTag
+		var trailers []string
+		if pruned := len(diffs) - len(kept); pruned > 0 {
+			// Documents why the commit lacks some of its source's changes.
+			trailers = append(trailers, fmt.Sprintf("grit-convergence-pruned: %d/%d", pruned, len(diffs)))
+			log.Printf("%s: %d of %d diffs already converged", c, pruned, len(diffs))
 		}
-		if *dump {
-			if err := patch.Write(os.Stdout); err != nil {
-				log.Fatal(err)
-			}
-			continue
-		}
-		applyPatch(dst, src, patch, c, &ncommit, pausedContextID)
+		deliver(c, patch, stripMessage, trailers...)
 	}
 	if nskipped > 0 {
 		log.Printf("%d commits skipped as already converged", nskipped)
+	}
+	if n := len(frontier.heads); n > 0 {
+		created, err := frontier.record(dst, view)
+		if err != nil {
+			log.Fatalf("%s: record converged source commits: %v", dst, err)
+		}
+		if created {
+			ncommit++
+		}
+		log.Printf("recorded %d converged source commit(s): later destination edits will not reopen them", n)
 	}
 
 	if !*push {

@@ -95,7 +95,8 @@ func holdsPausedSession(base string) bool {
 // qualify: a source clone rewritten by -linearize (or any foreign unpushed
 // state) diverges from its remote tips permanently, and the next open
 // discards such state either way — source clones hard-reset to the remote
-// tip, and OpenDestination discards tails without grit authorship markers —
+// tip, and OpenDestination resets past tails without grit authorship markers,
+// keeping them reachable only for the lifetime of the entry —
 // so the sweep applies the same marker gate and lets plain divergence age
 // out by TTL. Non-checkouts, checkouts without commits, and checkouts at or
 // behind their remote tips report false. Errors bias toward preservation:
@@ -120,7 +121,7 @@ func holdsUnpushedWork(base string) bool {
 	sawTip := false
 	diverged := false
 	var tips []string
-	for _, tip := range strings.Split(refs, "\n") {
+	for tip := range strings.SplitSeq(refs, "\n") {
 		tip = strings.TrimSpace(tip)
 		if tip == "" {
 			continue

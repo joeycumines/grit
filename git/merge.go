@@ -94,7 +94,7 @@ func (r *Repo) MergeChangeset(commit string, parents []string, dstPrefix string)
 		if err != nil {
 			return nil, nil, err
 		}
-		for _, path := range strings.Split(string(out), "\x00") {
+		for path := range strings.SplitSeq(string(out), "\x00") {
 			if path != "" {
 				candidates[path] = true
 			}
@@ -129,10 +129,7 @@ func (r *Repo) MergeChangeset(commit string, parents []string, dstPrefix string)
 	const lsTreeBatch = 500
 	state := map[string]TreeEntry{}
 	for start := 0; start < len(inScope); start += lsTreeBatch {
-		end := start + lsTreeBatch
-		if end > len(inScope) {
-			end = len(inScope)
-		}
+		end := min(start+lsTreeBatch, len(inScope))
 		specs := make([]string, 0, end-start)
 		for _, s := range inScope[start:end] {
 			specs = append(specs, ":(literal)"+s.full)
@@ -141,7 +138,7 @@ func (r *Repo) MergeChangeset(commit string, parents []string, dstPrefix string)
 		if err != nil {
 			return nil, nil, err
 		}
-		for _, line := range strings.Split(string(out), "\x00") {
+		for line := range strings.SplitSeq(string(out), "\x00") {
 			if line == "" {
 				continue
 			}
@@ -169,6 +166,122 @@ func (r *Repo) MergeChangeset(commit string, parents []string, dstPrefix string)
 		}
 	}
 	return entries, removals, nil
+}
+
+// InScopeChanges returns the destination-relative paths, within the repo's
+// prefix and as viewed through dstPrefix, that a commit changes relative to
+// the provided parent, or to its sole parent if none is provided.
+func (r *Repo) InScopeChanges(parent, commit, dstPrefix string) ([]string, error) {
+	args := []string{"diff-tree", "-r", "--name-only", "--no-renames", "-z"}
+	if parent != "" {
+		args = append(args, parent, commit)
+	} else {
+		args = append(args, "--root", "--no-commit-id", commit)
+	}
+	out, err := r.git(nil, append(args, r.scopeSpec()...)...)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for p := range strings.SplitSeq(string(out), "\x00") {
+		if p != "" && pathInPrefix(p, r.prefix) {
+			paths = append(paths, joinDst(dstPrefix, strings.TrimPrefix(strings.TrimPrefix(p, r.prefix), "/")))
+		}
+	}
+	return paths, nil
+}
+
+// scopeSpec returns the arguments limiting a command to the repo's prefix.
+func (r *Repo) scopeSpec() []string {
+	if r.prefix == "" {
+		return nil
+	}
+	return []string{"--", ":(top,literal)" + r.prefix}
+}
+
+// RevListTouching returns the commits reachable from commit but not from
+// base that may have changed any of the destination-relative paths, as
+// produced by InScopeChanges for the same dstPrefix.
+func (r *Repo) RevListTouching(base, commit string, paths []string, dstPrefix string) ([]string, error) {
+	var commits []string
+	// Pathspecs are batched like MergeChangeset's, for the same reason.
+	const batch = 500
+	for start := 0; start < len(paths); start += batch {
+		specs := []string{"--"}
+		for _, p := range paths[start:min(start+batch, len(paths))] {
+			specs = append(specs, ":(top,literal)"+r.SourcePath(p, dstPrefix))
+		}
+		regular, err := r.RevList(append([]string{"--no-merges", "--full-history", base + ".." + commit}, specs...)...)
+		if err != nil {
+			return nil, err
+		}
+		merges, err := r.mergesChanging(base+".."+commit, specs)
+		if err != nil {
+			return nil, err
+		}
+		commits = append(append(commits, regular...), merges...)
+	}
+	return commits, nil
+}
+
+// MergesInScope returns the merges of a revision range whose state within the
+// repo's prefix differs from that of any of their parents.
+func (r *Repo) MergesInScope(revs string) ([]string, error) {
+	return r.mergesChanging(revs, r.scopeSpec())
+}
+
+// mergesChanging returns the merges of a revision range that differ from any
+// of their parents in the paths of the pathspec arguments. Path limited
+// history cannot answer this: it judges a merge by its parents within the
+// range alone, hiding merges that override what they merge in.
+func (r *Repo) mergesChanging(revs string, specs []string) ([]string, error) {
+	list, err := r.git(nil, "rev-list", "--merges", revs)
+	if err != nil || len(list) == 0 {
+		return nil, err
+	}
+	out, err := r.git(list, append([]string{"diff-tree", "--stdin", "-m", "-r", "--raw", "--no-renames"}, specs...)...)
+	if err != nil {
+		return nil, err
+	}
+	// Each differing parent yields the merge's digest followed by raw diff
+	// lines, which begin with a colon.
+	var merges []string
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if line == "" || line[0] == ':' {
+			continue
+		}
+		if id := strings.Fields(line)[0]; len(merges) == 0 || merges[len(merges)-1] != id {
+			merges = append(merges, id)
+		}
+	}
+	return merges, nil
+}
+
+// SourcePath inverts the relocation of a path under the destination prefix:
+// it returns the repository-full path behind a destination-relative one.
+func (r *Repo) SourcePath(p, dstPrefix string) string {
+	if dstPrefix != "" {
+		p = strings.TrimPrefix(strings.TrimPrefix(p, strings.TrimSuffix(dstPrefix, "/")), "/")
+	}
+	return joinDst(r.prefix, p)
+}
+
+// ReadBlob returns the content of the named blob.
+func (r *Repo) ReadBlob(blob string) ([]byte, error) {
+	return r.git(nil, "cat-file", "blob", blob)
+}
+
+// WriteBlob stores content verbatim, bypassing worktree filters, and returns
+// its digest.
+func (r *Repo) WriteBlob(content []byte) (string, error) {
+	if content == nil {
+		content = []byte{}
+	}
+	out, err := r.git(content, "hash-object", "-w", "--stdin", "--no-filters")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // DesiredTree builds and returns a tree object capturing the provided

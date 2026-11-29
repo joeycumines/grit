@@ -38,7 +38,7 @@ var zeroBlob = strings.Repeat("0", 40)
 // zero digest. The second return value is false when the diff carries no
 // usable index line.
 func (d Diff) NewBlob() (string, bool) {
-	for _, line := range bytes.Split(d.Meta, []byte("\n")) {
+	for line := range bytes.SplitSeq(d.Meta, []byte("\n")) {
 		if !bytes.HasPrefix(line, []byte("index ")) {
 			continue
 		}
@@ -68,7 +68,7 @@ func (d Diff) NewBlob() (string, bool) {
 func (d Diff) NewMode() (string, bool) {
 	var fromIndex string
 	isDeleted := false
-	for _, line := range bytes.Split(d.Meta, []byte("\n")) {
+	for line := range bytes.SplitSeq(d.Meta, []byte("\n")) {
 		line := string(line)
 		switch {
 		case strings.HasPrefix(line, "deleted file mode "):

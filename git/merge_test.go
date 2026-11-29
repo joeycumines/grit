@@ -775,7 +775,7 @@ func TestDesiredTreeFileDirTransitions(t *testing.T) {
 		t.Fatalf("ls-tree tree2: %v\n%s", err, out2)
 	}
 	var sawFile bool
-	for _, name := range strings.Split(strings.TrimSpace(string(out2)), "\n") {
+	for name := range strings.SplitSeq(strings.TrimSpace(string(out2)), "\n") {
 		if strings.HasPrefix(name, "dd/") {
 			t.Fatalf("removed directory entry survived dir->file transition: %s", name)
 		}

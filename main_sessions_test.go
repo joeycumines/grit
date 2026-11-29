@@ -395,47 +395,40 @@ func TestResolveEmptyAMRejectsMovedHead(t *testing.T) {
 	}
 }
 
-func TestResolveEmptyAMRejectsUntaggedPatch(t *testing.T) {
-	src, dst := setupGritRepos(t)
-	srcSpec := src.bare + ",proj/," + testBranch
-	dstSpec := dst.bare + ",," + testBranch
-
-	src.write("proj/f.txt", "base f\n")
-	src.write("proj/g.txt", "base g\n")
-	src.commit("first commit")
-	src.push()
-	src.gritSync(dst, "-push", srcSpec, dstSpec)
-	dst.pull()
-
-	dst.write("f.txt", "destination f\n")
-	dst.write("g.txt", "source g\n")
-	dst.commit("destination change")
-	dst.push()
-	src.write("proj/f.txt", "source f\n")
-	src.write("proj/g.txt", "source g\n")
-	src.commit("partially converged source commit")
-	src.push()
-
-	out := gritOutput(t, src.gritBin, srcSpec, dstSpec)
-	if !strings.Contains(out, "conflict") {
-		t.Fatalf("expected a conflict, got:\n%s", out)
-	}
-
+// TestResolveEmptyAMRejectsForeignSession pins that a session grit did not
+// start is never concluded by it, whatever its message claims.
+func TestResolveEmptyAMRejectsForeignSession(t *testing.T) {
+	src, dst, srcSpec, dstSpec := syncedPair(t, map[string]string{"f.txt": "base f\n"})
 	clone := gritCloneDir(t, dst.bare, "", testBranch)
-	runGit(t, clone, "checkout", "HEAD", "--", "f.txt")
+	patch := filepath.Join(t.TempDir(), "foreign.patch")
+	writeFile(t, patch, strings.Join([]string{
+		"From " + strings.Repeat("1", 40) + " Mon Sep 17 00:00:00 2001",
+		"From: test <" + testAuthorEnv + ">",
+		"Date: Mon, 2 Jan 2006 15:04:05 +0000",
+		"Subject: foreign patch", "",
+		"fbshipit-source-id: " + srcHead(src),
+		"---", "",
+		"diff --git a/f.txt b/f.txt",
+		"index " + strings.Repeat("2", 40) + ".." + strings.Repeat("3", 40) + " 100644",
+		"--- a/f.txt", "+++ b/f.txt", "@@ -1 +1 @@", "-absent", "+present", "",
+	}, "\n"))
+	am := exec.Command("git", "-C", clone, "am", patch)
+	if out, err := am.CombinedOutput(); err == nil {
+		t.Fatalf("foreign patch unexpectedly applied:\n%s", out)
+	}
 	headBefore := strings.TrimSpace(runGitOut(t, clone, "rev-parse", "HEAD"))
 	out, err := runGrit(src.gritBin, []string{
 		"-config=user.name=test,user.email=" + testAuthorEnv,
 		"-resolve-empty", srcSpec, dstSpec,
 	})
-	if err == nil || !strings.Contains(out, "not a single tagged Grit patch") {
-		t.Fatalf("untagged paused patch was not refused clearly (err=%v):\n%s", err, out)
+	if err == nil || !strings.Contains(out, "not a Grit patch") {
+		t.Fatalf("foreign session was not refused clearly (err=%v):\n%s", err, out)
 	}
 	if got := strings.TrimSpace(runGitOut(t, clone, "rev-parse", "HEAD")); got != headBefore {
-		t.Fatalf("untagged-patch refusal moved HEAD: %s -> %s", headBefore, got)
+		t.Fatalf("refusal moved HEAD: %s -> %s", headBefore, got)
 	}
 	if _, err := os.Stat(filepath.Join(clone, ".git", "rebase-apply")); err != nil {
-		t.Fatalf("untagged-patch refusal cleared the paused session: %v", err)
+		t.Fatalf("refusal cleared the paused session: %v", err)
 	}
 }
 
@@ -512,9 +505,19 @@ func TestPauseWithoutPushThenPushLater(t *testing.T) {
 	}
 }
 
-// TestForeignUnpushedStateAborts verifies unpushed destination commits grit did
-// not author abort the run loudly instead of being preserved and published.
-func TestForeignUnpushedStateAborts(t *testing.T) {
+// requirePreserved asserts that the clone keeps the commit reachable after
+// grit set it aside.
+func requirePreserved(t *testing.T, clone, commit string) {
+	t.Helper()
+	if got := strings.TrimSpace(runGitOut(t, clone, "rev-parse", "refs/grit/preserved/"+commit)); got != commit {
+		t.Fatalf("unpublishable commit %s was not preserved: %s", commit, got)
+	}
+}
+
+// TestForeignUnpushedStateIsSetAside verifies unpushed destination commits grit
+// did not author are neither published nor destroyed: a manual resolution
+// committed without grit's trailers may be the only copy of that work.
+func TestForeignUnpushedStateIsSetAside(t *testing.T) {
 	src, dst := setupGritRepos(t)
 
 	srcSpec := src.bare + ",proj/," + testBranch
@@ -530,6 +533,7 @@ func TestForeignUnpushedStateAborts(t *testing.T) {
 	clone := gritCloneDir(t, dst.bare, "", testBranch)
 	runGit(t, clone, "-c", "user.email=t@e", "-c", "user.name=t",
 		"commit", "--allow-empty", "-m", "stray local commit")
+	stray := strings.TrimSpace(runGitOut(t, clone, "rev-parse", "HEAD"))
 
 	out := gritOutput(t, src.gritBin, srcSpec, dstSpec)
 	if !strings.Contains(out, "discarding stale clone cache") {
@@ -538,10 +542,12 @@ func TestForeignUnpushedStateAborts(t *testing.T) {
 	if !strings.Contains(out, "nothing to do") {
 		t.Fatalf("recovered run did not reach a fixed point:\n%s", out)
 	}
-	tracked := dst.gitOut("ls-files")
-	if strings.Contains(tracked, "stray") {
-		t.Fatalf("foreign content leaked into the destination:\n%s", tracked)
+	dst.pull()
+	if log := dst.gitOut("log", "--format=%s"); strings.Contains(log, "stray") {
+		t.Fatalf("foreign commit was published:\n%s", log)
 	}
+	requirePreserved(t, clone, stray)
+	requireFixedPoint(t, src, dst, srcSpec, dstSpec)
 }
 
 // TestSourceCloneStrayStateIsDiscarded verifies the read-through-cache contract:
@@ -588,9 +594,10 @@ func TestSourceCloneStrayStateIsDiscarded(t *testing.T) {
 	}
 }
 
-// TestDivergedGritTailIsDiscardedNotPreserved pins the ancestry gate: a diverged
-// all-grit tail can never push, so Open discards it instead of deferring loss.
-func TestDivergedGritTailIsDiscardedNotPreserved(t *testing.T) {
+// TestDivergedGritTailIsSetAside pins the ancestry gate: a diverged all-grit
+// tail can never push, so Open starts over from the remote tip, keeping the
+// tail (possibly a manual resolution) reachable.
+func TestDivergedGritTailIsSetAside(t *testing.T) {
 	src, dst := setupGritRepos(t)
 
 	srcSpec := src.bare + ",proj/," + testBranch
@@ -618,11 +625,13 @@ func TestDivergedGritTailIsDiscardedNotPreserved(t *testing.T) {
 	runGit(t, clone, "-c", "user.email=t@e", "-c", "user.name=t",
 		"commit", "--allow-empty", "-m",
 		"resolved session\n\nfbshipit-source-id: 0123456789abcdef0123456789abcdef01234567\n")
+	tail := strings.TrimSpace(runGitOut(t, clone, "rev-parse", "HEAD"))
 
 	out := gritOutput(t, src.gritBin, srcSpec, dstSpec)
 	if !strings.Contains(out, "discarding stale clone cache") {
-		t.Fatalf("diverged grit-authored tail was preserved instead of discarded:\n%s", out)
+		t.Fatalf("diverged grit-authored tail was carried forward:\n%s", out)
 	}
+	requirePreserved(t, clone, tail)
 	dst.pull()
 	if got := dstRead(t, dst.dir, "next.txt"); got != "v2\n" {
 		t.Fatalf("pending source change did not land after recovery: %q", got)

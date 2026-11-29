@@ -258,7 +258,7 @@ func TestWriteEscapesBodyInitialTokens(t *testing.T) {
 		out := b.String()
 		// The body's first line must not survive verbatim as a patch
 		// control line; only the envelope's own separator may appear bare.
-		first := strings.SplitN(body, "\n", 2)[0]
+		first, _, _ := strings.Cut(body, "\n")
 		if strings.Contains(out, "\n"+first+"\n") && !strings.Contains(first, zeroWidthSpace) {
 			t.Fatalf("body-initial %q unescaped in:\n%s", first, out)
 		}
